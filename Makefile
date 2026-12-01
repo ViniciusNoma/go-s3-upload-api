@@ -1,0 +1,33 @@
+.PHONY: test test-integration cover lint run run-memory up down logs smoke
+
+test: ## unit tests (fast, no Docker)
+	go test ./... -race -count=1
+
+test-integration: ## integration tests (start an S3 container via testcontainers)
+	go test ./... -race -count=1 -tags=integration
+
+cover: ## coverage across all tests
+	go test ./... -tags=integration -coverprofile=coverage.out
+	go tool cover -func=coverage.out | tail -1
+
+lint:
+	go vet ./...
+	gofmt -l . | (! grep .)
+
+run: ## run the API locally against the compose S3
+	set -a && . ./.env && set +a && go run ./cmd/api
+
+run-memory: ## run the API with in-memory storage (no Docker needed)
+	STORAGE_DRIVER=memory go run ./cmd/api
+
+up: ## start API + storage
+	docker compose up -d --build
+
+down:
+	docker compose down -v
+
+logs:
+	docker compose logs -f api
+
+smoke: ## e2e test against the running compose stack
+	./scripts/smoke.sh

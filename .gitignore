@@ -1,0 +1,40 @@
+# --- Build output ---
+/bin/
+/dist/
+*.exe
+
+# --- Go test and profiling artifacts ---
+*.test
+coverage.out
+coverage.html
+*.coverprofile
+*.prof
+*.pprof
+
+# --- Go workspace (machine-specific module overrides) ---
+go.work
+go.work.sum
+
+# --- Secrets and local config ---
+.env
+.env.*
+!.env.example
+docker-compose.override.yml
+
+# --- Claude Code: personal settings stay local (CLAUDE.md is shared) ---
+.claude/settings.local.json
+CLAUDE.local.md
+
+# --- Postman: globals and exported local environments may hold secrets ---
+*.postman_globals.json
+postman/*.local.json
+
+# --- Editors and OS ---
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# --- Scratch ---
+/tmp/

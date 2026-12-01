@@ -1,0 +1,35 @@
+services:
+  # S3-compatible storage (drop-in for MinIO, which no longer publishes public images).
+  storage:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "9000:9000" # S3 API
+      - "9001:9001" # web console
+    volumes:
+      - storage-data:/data
+
+  api:
+    build: .
+    depends_on:
+      - storage
+    environment:
+      PORT: 8080
+      S3_REGION: us-east-1
+      S3_BUCKET: ${S3_BUCKET:-uploads}
+      S3_ENDPOINT: http://storage:9000          # compose internal network
+      S3_PUBLIC_ENDPOINT: http://localhost:9000 # host used in presigned URLs
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
+      S3_USE_PATH_STYLE: "true"
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-10}
+      PRESIGN_TTL: 15m
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+volumes:
+  storage-data:
