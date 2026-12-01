@@ -177,15 +177,20 @@ func (s *Storage) PresignGet(ctx context.Context, key string, ttl time.Duration)
 // mapErr translates SDK errors into domain errors.
 func mapErr(err error) error {
 	var (
-		noSuchKey *types.NoSuchKey
-		notFound  *types.NotFound
-		apiErr    smithy.APIError
+		noSuchKey    *types.NoSuchKey
+		notFound     *types.NotFound
+		noSuchUpload *types.NoSuchUpload
+		apiErr       smithy.APIError
 	)
 	switch {
 	case errors.As(err, &noSuchKey), errors.As(err, &notFound):
 		return domain.ErrNotFound
 	case errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NoSuchKey" || apiErr.ErrorCode() == "NotFound"):
 		return domain.ErrNotFound
+	case errors.As(err, &noSuchUpload), errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchUpload":
+		return domain.ErrUploadNotFound
+	case errors.As(err, &apiErr) && apiErr.ErrorCode() == "EntityTooSmall":
+		return fmt.Errorf("%w: %s", domain.ErrPartTooSmall, apiErr.ErrorMessage())
 	}
 	return err
 }

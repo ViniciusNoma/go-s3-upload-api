@@ -26,6 +26,8 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
       S3_USE_PATH_STYLE: "true"
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-10}
+      MULTIPART_MAX_MB: ${MULTIPART_MAX_MB:-5120}
+      MULTIPART_ABORT_AFTER_DAYS: ${MULTIPART_ABORT_AFTER_DAYS:-1}
       PRESIGN_TTL: 15m
     ports:
       - "8080:8080"

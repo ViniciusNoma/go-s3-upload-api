@@ -35,12 +35,13 @@ const (
 
 type handler struct {
 	svc      FileService
+	uploads  UploadService
 	log      *slog.Logger
 	maxBytes int64
 }
 
-func NewRouter(svc FileService, log *slog.Logger, maxUploadBytes int64) http.Handler {
-	h := &handler{svc: svc, log: log, maxBytes: maxUploadBytes}
+func NewRouter(svc FileService, uploads UploadService, log *slog.Logger, maxUploadBytes int64) http.Handler {
+	h := &handler{svc: svc, uploads: uploads, log: log, maxBytes: maxUploadBytes}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.health)
@@ -51,6 +52,13 @@ func NewRouter(svc FileService, log *slog.Logger, maxUploadBytes int64) http.Han
 	mux.HandleFunc("GET /files/{key}", h.download)
 	mux.HandleFunc("GET /files/{key}/url", h.downloadURL)
 	mux.HandleFunc("DELETE /files/{key}", h.delete)
+
+	// Multipart uploads: clients send parts straight to the storage.
+	mux.HandleFunc("POST /uploads", h.startUpload)
+	mux.HandleFunc("POST /uploads/{key}/parts/urls", h.partURLs)
+	mux.HandleFunc("GET /uploads/{key}/parts", h.listParts)
+	mux.HandleFunc("POST /uploads/{key}/complete", h.completeUpload)
+	mux.HandleFunc("DELETE /uploads/{key}", h.abortUpload)
 
 	return recoverer(log, requestLogger(log, mux))
 }
@@ -152,16 +160,20 @@ func statusFor(err error) (int, string) {
 	switch {
 	case errors.As(err, &tooBig), errors.Is(err, domain.ErrFileTooLarge):
 		return http.StatusRequestEntityTooLarge, domain.ErrFileTooLarge.Error()
-	case errors.Is(err, domain.ErrContentTypeNotAllowed):
+	case errors.Is(err, domain.ErrContentTypeNotAllowed), errors.Is(err, domain.ErrContentTypeMismatch):
 		return http.StatusUnsupportedMediaType, err.Error()
-	case errors.Is(err, domain.ErrEmptyFile), errors.Is(err, domain.ErrInvalidKey):
+	case errors.Is(err, domain.ErrEmptyFile), errors.Is(err, domain.ErrInvalidKey),
+		errors.Is(err, domain.ErrInvalidUploadID), errors.Is(err, domain.ErrInvalidPartNumber),
+		errors.Is(err, errBadJSON):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, http.ErrMissingFile):
 		return http.StatusBadRequest, `multipart field "file" is required`
 	case errors.Is(err, http.ErrNotMultipart):
 		return http.StatusBadRequest, "request must be multipart/form-data"
-	case errors.Is(err, domain.ErrNotFound):
+	case errors.Is(err, domain.ErrNotFound), errors.Is(err, domain.ErrUploadNotFound):
 		return http.StatusNotFound, err.Error()
+	case errors.Is(err, domain.ErrMissingParts), errors.Is(err, domain.ErrPartTooSmall):
+		return http.StatusConflict, err.Error()
 	default:
 		return http.StatusInternalServerError, "internal server error"
 	}

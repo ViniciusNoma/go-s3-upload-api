@@ -38,10 +38,15 @@ func (p UploadPolicy) Validate(size int64, contentType string) error {
 	if size > p.MaxBytes {
 		return ErrFileTooLarge
 	}
-	if !slices.Contains(p.AllowedContentTypes, NormalizeContentType(contentType)) {
+	if !p.AllowsContentType(contentType) {
 		return ErrContentTypeNotAllowed
 	}
 	return nil
+}
+
+// AllowsContentType reports whether the (normalized) content type is allowed.
+func (p UploadPolicy) AllowsContentType(contentType string) bool {
+	return slices.Contains(p.AllowedContentTypes, NormalizeContentType(contentType))
 }
 
 // NormalizeContentType strips parameters and lowercases the media type:

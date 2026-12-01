@@ -34,6 +34,41 @@ The spec is **spec-first and tested**: every response produced by the HTTP tests
 | `DELETE` | `/files/{key}` | Delete a file | `204`, `404` |
 | `GET` | `/healthz` | Liveness probe | `200` |
 
+### Multipart uploads (large files)
+
+For files above the simple upload limit, the client splits the file into parts (at least 5 MiB each, except the last) and **sends every part straight to the storage** through presigned URLs. The API only coordinates and validates, so large files never go through it.
+
+| Method | Route | Description | Responses |
+|---|---|---|---|
+| `POST` | `/uploads` | Start an upload, declaring the content type | `201`, `400`, `415` |
+| `POST` | `/uploads/{key}/parts/urls` | Presigned `PUT` URLs for the given part numbers | `200`, `400`, `404` |
+| `GET` | `/uploads/{key}/parts?uploadId=` | Parts already received (resume support) | `200`, `400`, `404` |
+| `POST` | `/uploads/{key}/complete` | Validate and assemble the file | `201`, `400`, `404`, `409`, `413`, `415` |
+| `DELETE` | `/uploads/{key}?uploadId=` | Abort and discard the parts | `204`, `400`, `404` |
+
+```bash
+curl -X POST localhost:8080/uploads -H 'Content-Type: application/json' -d '{"contentType":"application/pdf"}'
+# {"key":"3ec5...692b.pdf","uploadId":"...","minPartSize":5242880,"maxPartNumber":10000,"maxSize":5368709120}
+
+curl -X POST localhost:8080/uploads/3ec5...692b.pdf/parts/urls -H 'Content-Type: application/json' \
+  -d '{"uploadId":"...","partNumbers":[1,2,3]}'
+# {"parts":[{"partNumber":1,"url":"http://localhost:9000/..."}, ...],"expiresIn":900}
+
+curl -T part_1 "<url of part 1>"   # repeat for each part, in any order or in parallel
+
+curl -X POST localhost:8080/uploads/3ec5...692b.pdf/complete -H 'Content-Type: application/json' \
+  -d '{"uploadId":"...","totalParts":3}'
+# 201 → the file is now available under /files/{key}
+```
+
+What `complete` guarantees:
+
+- **No silent gaps:** parts must be exactly `1..totalParts`. Checking only the count is a classic bug: S3 accepts non-contiguous part numbers, so parts 1, 2 and 4 with `totalParts: 3` would assemble a file missing part 3. The upload is kept (`409`) so the client can send the missing part.
+- **Size limit:** the parts never pass through the API, so the total is checked from the storage's part list; above `MULTIPART_MAX_MB` the upload is aborted (`413`).
+- **Content check:** the content type is declared on start (S3 fixes it at creation); after assembly the first bytes are sniffed and a mismatching file is deleted (`415`).
+- **Idempotent:** retrying after a lost response returns the stored file instead of failing with "upload not found".
+- **No orphaned parts:** a bucket lifecycle rule discards uploads left unfinished for `MULTIPART_ABORT_AFTER_DAYS`. Without it, parts of abandoned uploads stay billed forever while invisible in object listings.
+
 ```bash
 curl -F "file=@photo.png" localhost:8080/files
 # {"key":"3ec50658d24d9953662f78b15af7482c.png","size":48213,"contentType":"image/png",...}
@@ -51,6 +86,8 @@ The [`postman/`](postman) folder holds a ready-to-import collection and a local 
 1. Import both files in `postman/` (**Import** → drag the files).
 2. Set **Settings → General → Working directory** to the repository root, so uploads find the files in `testdata/`.
 3. Select the `go-s3-upload-api (local)` environment and run the collection.
+
+The same collection runs headless with [Newman](https://github.com/postmanlabs/newman) (`make postman`, against the running stack) and in CI, so it is tested like the rest of the project. The repository file is the source of truth; edit it through PRs.
 
 ## Architecture
 
@@ -89,7 +126,7 @@ internal/
     storage/s3store/  outbound S3 (AWS SDK v2)
     storage/memory/   outbound in-memory (used in tests)
     idgen/            random 128-bit IDs
-  storagetest/        contract suite shared by every storage implementation
+  storagetest/        contract suites shared by every storage implementation (simple + multipart)
   config/             environment variables
 ```
 
@@ -140,7 +177,9 @@ Coverage: domain 100%, config 100%, httpapi 96%, usecase 90%, s3store 86%.
 | `S3_USE_PATH_STYLE` | `false` | `true` for RustFS/MinIO |
 | `MAX_UPLOAD_MB` | `10` | |
 | `ALLOWED_CONTENT_TYPES` | png, jpeg, gif, webp, pdf, txt | comma-separated list |
-| `PRESIGN_TTL` | `15m` | presigned URL lifetime |
+| `PRESIGN_TTL` | `15m` | lifetime of presigned download and part upload URLs |
+| `MULTIPART_MAX_MB` | `5120` | maximum size of a file assembled from parts |
+| `MULTIPART_ABORT_AFTER_DAYS` | `1` | lifecycle rule: discard multipart uploads left unfinished |
 | `PORT` | `8080` | |
 
 **Why `S3_PUBLIC_ENDPOINT`?** A presigned URL's signature includes the host. Inside compose the API talks to `http://storage:9000`, but the URL is opened by a browser at `http://localhost:9000`. That's why the presigner uses a separate client pointed at the public endpoint.

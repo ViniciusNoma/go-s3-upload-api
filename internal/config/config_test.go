@@ -93,3 +93,51 @@ func TestLoad_Invalid(t *testing.T) {
 		})
 	}
 }
+
+func TestLoad_MultipartDefaults(t *testing.T) {
+	t.Setenv("S3_BUCKET", "b")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MultipartMaxBytes != 5<<30 {
+		t.Errorf("MultipartMaxBytes = %d, want 5 GiB", cfg.MultipartMaxBytes)
+	}
+	if cfg.MultipartAbortAfterDays != 1 {
+		t.Errorf("MultipartAbortAfterDays = %d, want 1", cfg.MultipartAbortAfterDays)
+	}
+}
+
+func TestLoad_MultipartFromEnv(t *testing.T) {
+	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("MULTIPART_MAX_MB", "100")
+	t.Setenv("MULTIPART_ABORT_AFTER_DAYS", "3")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MultipartMaxBytes != 100<<20 || cfg.MultipartAbortAfterDays != 3 {
+		t.Errorf("cfg = %+v", cfg)
+	}
+}
+
+func TestLoad_MultipartInvalid(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"zero max":       {"MULTIPART_MAX_MB": "0"},
+		"text max":       {"MULTIPART_MAX_MB": "big"},
+		"zero abort":     {"MULTIPART_ABORT_AFTER_DAYS": "0"},
+		"negative abort": {"MULTIPART_ABORT_AFTER_DAYS": "-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("S3_BUCKET", "b")
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := config.Load(); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}

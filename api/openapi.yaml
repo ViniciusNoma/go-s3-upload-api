@@ -18,6 +18,8 @@ servers:
 tags:
   - name: files
     description: File operations
+  - name: multipart
+    description: Multipart uploads for large files (parts go straight to the storage)
   - name: health
     description: Probes
 
@@ -190,8 +192,237 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /uploads:
+    post:
+      tags: [multipart]
+      summary: Start a multipart upload
+      operationId: startMultipartUpload
+      description: |
+        For large files. The client splits the file into parts and sends each one
+        straight to the storage through presigned URLs, so the bytes never go
+        through the API. Every part but the last must be at least `minPartSize`.
+
+        Flow: start → get part URLs → `PUT` each part → complete (or abort).
+        The content type is declared here because S3 fixes it at creation;
+        complete checks that the assembled bytes match it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [contentType]
+              additionalProperties: false
+              properties:
+                contentType:
+                  type: string
+                  example: application/pdf
+      responses:
+        "201":
+          description: Upload started. Keep `key` and `uploadId` for the next calls.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StartedUpload"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "415":
+          description: The declared content type is not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /uploads/{key}/parts/urls:
+    parameters:
+      - $ref: "#/components/parameters/Key"
+    post:
+      tags: [multipart]
+      summary: Get presigned URLs to upload parts
+      operationId: getPartUploadURLs
+      description: |
+        Returns one presigned URL per requested part number. Upload each part with
+        an HTTP `PUT` of the raw bytes to its URL; no credentials are needed.
+        Part numbers are integers from 1 to 10000, unique, up to 1000 per request.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uploadId, partNumbers]
+              additionalProperties: false
+              properties:
+                uploadId:
+                  type: string
+                partNumbers:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  uniqueItems: true
+                  items:
+                    type: integer
+                    minimum: 1
+                    maximum: 10000
+                  example: [1, 2, 3]
+      responses:
+        "200":
+          description: Presigned part URLs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [parts, expiresIn]
+                properties:
+                  parts:
+                    type: array
+                    items:
+                      type: object
+                      required: [partNumber, url]
+                      properties:
+                        partNumber:
+                          type: integer
+                        url:
+                          type: string
+                          format: uri
+                  expiresIn:
+                    type: integer
+                    description: Seconds until the URLs expire.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/UploadNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /uploads/{key}/parts:
+    parameters:
+      - $ref: "#/components/parameters/Key"
+    get:
+      tags: [multipart]
+      summary: List uploaded parts
+      operationId: listUploadedParts
+      description: Parts already received by the storage, to resume an interrupted upload.
+      parameters:
+        - $ref: "#/components/parameters/UploadID"
+      responses:
+        "200":
+          description: Uploaded parts, sorted by part number.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [parts]
+                properties:
+                  parts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Part"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/UploadNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /uploads/{key}/complete:
+    parameters:
+      - $ref: "#/components/parameters/Key"
+    post:
+      tags: [multipart]
+      summary: Complete a multipart upload
+      operationId: completeMultipartUpload
+      description: |
+        Assembles the file after checking that:
+        - the uploaded parts are exactly `1..totalParts` (no gaps);
+        - every part but the last is at least `minPartSize`;
+        - the total size is within `maxSize` (otherwise the upload is aborted);
+        - the bytes match the declared content type (otherwise the file is deleted).
+
+        Idempotent: retrying after a lost response returns the stored file.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uploadId, totalParts]
+              additionalProperties: false
+              properties:
+                uploadId:
+                  type: string
+                totalParts:
+                  type: integer
+                  minimum: 1
+                  maximum: 10000
+      responses:
+        "201":
+          description: File assembled; it is now available under `/files/{key}`.
+          headers:
+            Location:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/File"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/UploadNotFound"
+        "409":
+          description: Parts are missing or a non-last part is too small. The upload is kept so the client can fix it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: The assembled file exceeds `maxSize`. The upload was aborted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "415":
+          description: The bytes do not match the declared content type. The file was deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /uploads/{key}:
+    parameters:
+      - $ref: "#/components/parameters/Key"
+    delete:
+      tags: [multipart]
+      summary: Abort a multipart upload
+      operationId: abortMultipartUpload
+      parameters:
+        - $ref: "#/components/parameters/UploadID"
+      responses:
+        "204":
+          description: Upload aborted and its parts discarded.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/UploadNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+
 components:
   parameters:
+    UploadID:
+      name: uploadId
+      in: query
+      required: true
+      description: ID returned when the multipart upload was started.
+      schema:
+        type: string
+
     Key:
       name: key
       in: path
@@ -202,6 +433,39 @@ components:
         example: 3ec50658d24d9953662f78b15af7482c.pdf
 
   schemas:
+    StartedUpload:
+      type: object
+      required: [key, uploadId, minPartSize, maxPartNumber, maxSize]
+      properties:
+        key:
+          type: string
+          example: 3ec50658d24d9953662f78b15af7482c.pdf
+        uploadId:
+          type: string
+        minPartSize:
+          type: integer
+          description: Minimum size in bytes of every part but the last.
+          example: 5242880
+        maxPartNumber:
+          type: integer
+          example: 10000
+        maxSize:
+          type: integer
+          format: int64
+          description: Maximum size in bytes of the assembled file.
+
+    Part:
+      type: object
+      required: [partNumber, size, etag]
+      properties:
+        partNumber:
+          type: integer
+        size:
+          type: integer
+          format: int64
+        etag:
+          type: string
+
     File:
       type: object
       required: [key, size, lastModified]
@@ -230,6 +494,15 @@ components:
           type: string
 
   responses:
+    UploadNotFound:
+      description: The multipart upload does not exist (unknown, completed or aborted).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: multipart upload not found
+
     BadRequest:
       description: Invalid request (empty file, missing `file` field, not multipart, invalid key).
       content:

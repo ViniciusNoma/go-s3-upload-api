@@ -52,11 +52,18 @@ func run(logger *slog.Logger) error {
 		},
 		PresignTTL: cfg.PresignTTL,
 	})
+	uploads := usecase.NewMultipart(store, store, idgen.Random{}, usecase.MultipartOptions{
+		Policy: domain.UploadPolicy{
+			MaxBytes:            cfg.MultipartMaxBytes,
+			AllowedContentTypes: cfg.AllowedContentTypes,
+		},
+		PresignTTL: cfg.PresignTTL,
+	})
 
 	// --- driving (inbound) adapter ---
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           httpapi.NewRouter(files, logger, cfg.MaxUploadBytes),
+		Handler:           httpapi.NewRouter(files, uploads, logger, cfg.MaxUploadBytes),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      2 * time.Minute,
@@ -85,10 +92,16 @@ func run(logger *slog.Logger) error {
 	return srv.Shutdown(shutdownCtx)
 }
 
-// newStorage picks the FileStorage implementation from STORAGE_DRIVER.
+// storage is what every driver must offer: simple and multipart uploads.
+type storage interface {
+	usecase.FileStorage
+	usecase.MultipartStorage
+}
+
+// newStorage picks the storage implementation from STORAGE_DRIVER.
 // Adding a provider means a new adapter (verified by internal/storagetest)
 // plus one case here; the core and the HTTP layer stay untouched.
-func newStorage(ctx context.Context, cfg config.Config, logger *slog.Logger) (usecase.FileStorage, error) {
+func newStorage(ctx context.Context, cfg config.Config, logger *slog.Logger) (storage, error) {
 	switch cfg.StorageDriver {
 	case config.DriverMemory:
 		logger.Warn("using in-memory storage: files are lost on restart and presigned URLs are not downloadable")
@@ -109,6 +122,11 @@ func newStorage(ctx context.Context, cfg config.Config, logger *slog.Logger) (us
 		}
 		if err := ensureBucketWithRetry(ctx, store, logger); err != nil {
 			return nil, err
+		}
+		// Not fatal: some S3-compatible servers lack lifecycle support, and
+		// uploads still work; abandoned parts just are not cleaned up.
+		if err := store.ConfigureAbortIncompleteUploads(ctx, cfg.MultipartAbortAfterDays); err != nil {
+			logger.Warn("could not configure cleanup of abandoned multipart uploads", "err", err)
 		}
 		return store, nil
 

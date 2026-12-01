@@ -30,6 +30,9 @@ type Config struct {
 	MaxUploadBytes      int64
 	AllowedContentTypes []string
 	PresignTTL          time.Duration
+
+	MultipartMaxBytes       int64 // limit for files assembled from parts
+	MultipartAbortAfterDays int32 // lifecycle: discard unfinished uploads after N days
 }
 
 func Load() (Config, error) {
@@ -56,6 +59,18 @@ func Load() (Config, error) {
 		return cfg, fmt.Errorf("invalid MAX_UPLOAD_MB: must be a positive integer")
 	}
 	cfg.MaxUploadBytes = maxMB << 20
+
+	multipartMB, err := strconv.ParseInt(getEnv("MULTIPART_MAX_MB", "5120"), 10, 64)
+	if err != nil || multipartMB <= 0 {
+		return cfg, fmt.Errorf("invalid MULTIPART_MAX_MB: must be a positive integer")
+	}
+	cfg.MultipartMaxBytes = multipartMB << 20
+
+	abortDays, err := strconv.ParseInt(getEnv("MULTIPART_ABORT_AFTER_DAYS", "1"), 10, 32)
+	if err != nil || abortDays <= 0 {
+		return cfg, fmt.Errorf("invalid MULTIPART_ABORT_AFTER_DAYS: must be a positive integer")
+	}
+	cfg.MultipartAbortAfterDays = int32(abortDays)
 
 	if cfg.PresignTTL, err = time.ParseDuration(getEnv("PRESIGN_TTL", "15m")); err != nil || cfg.PresignTTL <= 0 {
 		return cfg, fmt.Errorf("invalid PRESIGN_TTL (e.g. 15m, 1h)")

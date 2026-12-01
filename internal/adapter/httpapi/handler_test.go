@@ -34,14 +34,30 @@ func (brokenStorage) List(context.Context, string) ([]domain.File, error) {
 
 const maxBytes = 1024
 
-func newServer(t *testing.T, store usecase.FileStorage) http.Handler {
+// backend is a storage supporting simple and multipart uploads.
+type backend interface {
+	usecase.FileStorage
+	usecase.MultipartStorage
+}
+
+// multipartMaxBytes is the assembled-file limit used by the multipart tests.
+const multipartMaxBytes = 6 << 20
+
+func newServer(t *testing.T, store backend) http.Handler {
 	t.Helper()
-	svc := usecase.NewFiles(store, fixedID("abc123"), usecase.Options{
+	files := usecase.NewFiles(store, fixedID("abc123"), usecase.Options{
 		Policy:     domain.UploadPolicy{MaxBytes: maxBytes, AllowedContentTypes: []string{"text/plain"}},
 		PresignTTL: 10 * time.Minute,
 	})
+	uploads := usecase.NewMultipart(store, store, fixedID("abc123"), usecase.MultipartOptions{
+		Policy: domain.UploadPolicy{
+			MaxBytes:            multipartMaxBytes,
+			AllowedContentTypes: []string{"application/pdf", "image/png", "text/plain"},
+		},
+		PresignTTL: 10 * time.Minute,
+	})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return httpapi.NewRouter(svc, logger, maxBytes)
+	return httpapi.NewRouter(files, uploads, logger, maxBytes)
 }
 
 func multipartBody(t *testing.T, field, filename string, content []byte) (*bytes.Buffer, string) {
