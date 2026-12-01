@@ -87,6 +87,8 @@ The [`postman/`](postman) folder holds a ready-to-import collection and a local 
 2. Set **Settings → General → Working directory** to the repository root, so uploads find the files in `testdata/`.
 3. Select the `go-s3-upload-api (local)` environment and run the collection.
 
+The same collection runs headless with [Newman](https://github.com/postmanlabs/newman) (`make postman`, against the running stack) and in CI, so it is tested like the rest of the project. The repository file is the source of truth; edit it through PRs.
+
 ## Architecture
 
 ```mermaid

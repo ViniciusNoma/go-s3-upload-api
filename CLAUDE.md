@@ -25,6 +25,7 @@ Dependency rule: `adapter → usecase → domain`. The core never imports HTTP, 
 - `make lint`: `go vet` + `gofmt`
 - `make run-memory`: run the API without Docker (in-memory storage)
 - `make up` / `make smoke` / `make down`: compose stack and e2e smoke test (`scripts/smoke.sh`)
+- `make postman`: run the Postman collection with Newman against the running stack (also runs in CI). The repo file `postman/*.json` is the source of truth; keep it in sync when routes change.
 
 Run `make lint test` before finishing any change; run `make test-integration` when touching `s3store` or `storagetest`.
 

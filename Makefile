@@ -1,4 +1,4 @@
-.PHONY: test test-integration cover lint run run-memory up down logs smoke
+.PHONY: test test-integration cover lint run run-memory up down logs smoke postman
 
 test: ## unit tests (fast, no Docker)
 	go test ./... -race -count=1
@@ -31,3 +31,7 @@ logs:
 
 smoke: ## e2e test against the running compose stack
 	./scripts/smoke.sh
+
+postman: ## run the Postman collection with Newman against the running compose stack
+	npx --yes newman@6 run postman/go-s3-upload-api.postman_collection.json \
+		-e postman/local.postman_environment.json --working-dir . --color on

@@ -31,6 +31,8 @@ jobs:
         run: docker compose up -d --build
       - name: Smoke test
         run: make smoke
+      - name: Postman collection (Newman)
+        run: make postman
       - name: Logs on failure
         if: failure()
         run: docker compose logs
