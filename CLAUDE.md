@@ -10,10 +10,11 @@ Dependency rule: `adapter → usecase → domain`. The core never imports HTTP, 
 |---|---|
 | `internal/domain/` | Pure rules and errors (`File`, `UploadPolicy`, `NewKey`, `ValidateKey`). No I/O. |
 | `internal/usecase/` | Use cases (`Files`) + ports in `ports.go` (`FileStorage`, `IDGenerator`). Ports live with their consumer. |
+| `internal/usecase/multipart.go` | Multipart flow: start, part URLs, list, complete (validates parts 1..N, size, content), abort. Clients PUT parts straight to the storage. |
 | `internal/adapter/httpapi/` | Inbound HTTP: routes in `NewRouter`, domain error → status in `statusFor`. |
 | `internal/adapter/storage/s3store/` | Outbound S3 (AWS SDK v2). |
 | `internal/adapter/storage/memory/` | In-memory `FileStorage`, used as the test fake. |
-| `internal/storagetest/` | Contract suite every `FileStorage` must pass (memory and S3). |
+| `internal/storagetest/` | Contract suites every storage must pass, memory and S3: `Run` (FileStorage) and `RunMultipart` (MultipartStorage, parts sent via real presigned PUTs on S3). |
 | `api/` | `openapi.yaml` (the API contract) + `docs.html`, embedded with `go:embed`. |
 | `cmd/api/main.go` | Composition root: the only place that wires layers together. `newStorage` picks the adapter from `STORAGE_DRIVER` (`s3` or `memory`). |
 

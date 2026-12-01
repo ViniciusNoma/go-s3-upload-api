@@ -51,4 +51,60 @@ expect_status 415 "HTML disguised as .png is rejected" -F "file=@$TMP/evil.png" 
 expect_status 204 "delete" -X DELETE "$API/files/$KEY"
 expect_status 404 "download after delete" "$API/files/$KEY"
 
+# --- Multipart upload: parts go straight to the storage via presigned URLs ---
+echo "Multipart upload"
+command -v jq >/dev/null || fail "jq is required for the multipart checks"
+
+post_json() { # <expected> <description> <path> <json>
+  expect_status "$1" "$2" -H "Content-Type: application/json" -d "$4" "$API$3"
+}
+put_part() { # <part number> <file>
+  local url
+  url=$(jq -r --argjson n "$1" '.parts[] | select(.partNumber == $n) | .url' "$TMP/urls.json")
+  expect_status 200 "PUT part $1 straight to the storage" -T "$2" "$url"
+}
+
+# An 11 MiB "PDF" split into 5 MiB + 5 MiB + 1 MiB parts.
+{ printf '%%PDF-1.4\n'; head -c $((11 * 1024 * 1024)) /dev/urandom; } > "$TMP/big.pdf"
+split -b 5242880 "$TMP/big.pdf" "$TMP/part_"
+
+post_json 201 "start multipart upload" "/uploads" '{"contentType":"application/pdf"}'
+MKEY=$(jq -r .key "$TMP/body"); UPID=$(jq -r .uploadId "$TMP/body")
+[[ "$MKEY" == *.pdf && -n "$UPID" ]] && pass "upload started: $MKEY" || fail "unexpected start response"
+
+post_json 200 "presigned URLs for 3 parts" "/uploads/$MKEY/parts/urls" "{\"uploadId\":\"$UPID\",\"partNumbers\":[1,2,3]}"
+cp "$TMP/body" "$TMP/urls.json"
+
+put_part 1 "$TMP/part_aa"
+put_part 3 "$TMP/part_ac"
+post_json 409 "complete with a missing part 2 is refused" "/uploads/$MKEY/complete" "{\"uploadId\":\"$UPID\",\"totalParts\":3}"
+
+put_part 2 "$TMP/part_ab"
+expect_status 200 "list uploaded parts" "$API/uploads/$MKEY/parts?uploadId=$UPID"
+[[ "$(jq '.parts | length' "$TMP/body")" == 3 ]] && pass "3 parts received" || fail "expected 3 parts"
+
+post_json 201 "complete multipart upload" "/uploads/$MKEY/complete" "{\"uploadId\":\"$UPID\",\"totalParts\":3}"
+[[ "$(jq -r .size "$TMP/body")" == "$(wc -c < "$TMP/big.pdf" | tr -d ' ')" ]] && pass "assembled size matches" || fail "size mismatch"
+post_json 201 "retrying complete is idempotent" "/uploads/$MKEY/complete" "{\"uploadId\":\"$UPID\",\"totalParts\":3}"
+
+curl -s -o "$TMP/downloaded.pdf" "$API/files/$MKEY"
+cmp -s "$TMP/big.pdf" "$TMP/downloaded.pdf" && pass "downloaded file is byte-identical to the original" || fail "downloaded file differs"
+expect_status 204 "delete assembled file" -X DELETE "$API/files/$MKEY"
+
+# Declared PNG, sent PDF: the assembled file is rejected and deleted.
+post_json 201 "start upload declaring image/png" "/uploads" '{"contentType":"image/png"}'
+LKEY=$(jq -r .key "$TMP/body"); LUPID=$(jq -r .uploadId "$TMP/body")
+post_json 200 "presigned URL for 1 part" "/uploads/$LKEY/parts/urls" "{\"uploadId\":\"$LUPID\",\"partNumbers\":[1]}"
+cp "$TMP/body" "$TMP/urls.json"
+put_part 1 "$(dirname "$0")/../testdata/sample.pdf"
+post_json 415 "content not matching the declared type is refused" "/uploads/$LKEY/complete" "{\"uploadId\":\"$LUPID\",\"totalParts\":1}"
+expect_status 404 "refused file was deleted" "$API/files/$LKEY"
+
+# Abort
+post_json 201 "start upload to abort" "/uploads" '{"contentType":"text/plain"}'
+AKEY=$(jq -r .key "$TMP/body"); AUPID=$(jq -r .uploadId "$TMP/body")
+expect_status 204 "abort upload" -X DELETE "$API/uploads/$AKEY?uploadId=$AUPID"
+expect_status 404 "aborted upload is gone" "$API/uploads/$AKEY/parts?uploadId=$AUPID"
+
+
 echo "All good ✅"
