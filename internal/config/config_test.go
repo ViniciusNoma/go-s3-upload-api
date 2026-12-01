@@ -1,0 +1,95 @@
+package config_test
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/config"
+)
+
+func TestLoad_Defaults(t *testing.T) {
+	t.Setenv("S3_BUCKET", "uploads")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Port != "8080" || cfg.S3Region != "us-east-1" || cfg.MaxUploadBytes != 10<<20 ||
+		cfg.PresignTTL != 15*time.Minute || cfg.S3UsePathStyle {
+		t.Errorf("unexpected defaults: %+v", cfg)
+	}
+	if !slices.Contains(cfg.AllowedContentTypes, "image/png") {
+		t.Errorf("AllowedContentTypes = %v", cfg.AllowedContentTypes)
+	}
+	if cfg.StorageDriver != config.DriverS3 {
+		t.Errorf("StorageDriver = %q, want %q", cfg.StorageDriver, config.DriverS3)
+	}
+}
+
+func TestLoad_MemoryDriverDoesNotRequireS3Settings(t *testing.T) {
+	t.Setenv("STORAGE_DRIVER", "memory")
+	t.Setenv("S3_BUCKET", "")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.StorageDriver != config.DriverMemory {
+		t.Errorf("StorageDriver = %q, want %q", cfg.StorageDriver, config.DriverMemory)
+	}
+}
+
+func TestLoad_DriverIsCaseInsensitive(t *testing.T) {
+	t.Setenv("STORAGE_DRIVER", " Memory ")
+
+	cfg, err := config.Load()
+	if err != nil || cfg.StorageDriver != config.DriverMemory {
+		t.Fatalf("Load = %q, %v", cfg.StorageDriver, err)
+	}
+}
+
+func TestLoad_FromEnv(t *testing.T) {
+	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("S3_ENDPOINT", "http://rustfs:9000")
+	t.Setenv("S3_USE_PATH_STYLE", "true")
+	t.Setenv("MAX_UPLOAD_MB", "5")
+	t.Setenv("PRESIGN_TTL", "1h")
+	t.Setenv("ALLOWED_CONTENT_TYPES", " image/png , text/plain ,")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MaxUploadBytes != 5<<20 || cfg.PresignTTL != time.Hour || !cfg.S3UsePathStyle {
+		t.Errorf("cfg = %+v", cfg)
+	}
+	if !slices.Equal(cfg.AllowedContentTypes, []string{"image/png", "text/plain"}) {
+		t.Errorf("AllowedContentTypes = %q", cfg.AllowedContentTypes)
+	}
+	if cfg.S3PublicEndpoint != "http://rustfs:9000" {
+		t.Errorf("PublicEndpoint should fall back to Endpoint, got %q", cfg.S3PublicEndpoint)
+	}
+}
+
+func TestLoad_Invalid(t *testing.T) {
+	tests := map[string]map[string]string{
+		"missing bucket":            {"S3_BUCKET": ""},
+		"missing bucket for s3":     {"STORAGE_DRIVER": "s3", "S3_BUCKET": ""},
+		"unknown storage driver":    {"STORAGE_DRIVER": "ftp", "S3_BUCKET": "b"},
+		"zero MAX_UPLOAD_MB":        {"S3_BUCKET": "b", "MAX_UPLOAD_MB": "0"},
+		"non-numeric MAX_UPLOAD_MB": {"S3_BUCKET": "b", "MAX_UPLOAD_MB": "ten"},
+		"bad PRESIGN_TTL":           {"S3_BUCKET": "b", "PRESIGN_TTL": "tomorrow"},
+		"bad path style":            {"S3_BUCKET": "b", "S3_USE_PATH_STYLE": "maybe"},
+	}
+	for name, env := range tests {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := config.Load(); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
