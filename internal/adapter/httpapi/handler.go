@@ -1,0 +1,181 @@
+// Package httpapi is the inbound HTTP adapter: it turns requests into use case
+// calls and domain errors into status codes.
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/ViniciusNoma/go-s3-upload-api/api"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/domain"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/usecase"
+)
+
+// FileService is what the handler needs from the use cases.
+type FileService interface {
+	Upload(ctx context.Context, in usecase.UploadInput) (domain.File, error)
+	Download(ctx context.Context, key string) (io.ReadCloser, domain.File, error)
+	List(ctx context.Context) ([]domain.File, error)
+	Delete(ctx context.Context, key string) error
+	DownloadURL(ctx context.Context, key string) (usecase.DownloadURL, error)
+}
+
+const (
+	// Headroom for multipart headers on top of the file itself.
+	multipartOverhead = 1 << 20
+	// Multipart parts above this size spill to a temp file instead of memory.
+	multipartMemory = 8 << 20
+)
+
+type handler struct {
+	svc      FileService
+	log      *slog.Logger
+	maxBytes int64
+}
+
+func NewRouter(svc FileService, log *slog.Logger, maxUploadBytes int64) http.Handler {
+	h := &handler{svc: svc, log: log, maxBytes: maxUploadBytes}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", h.health)
+	mux.HandleFunc("GET /openapi.yaml", serveStatic("application/yaml", api.Spec))
+	mux.HandleFunc("GET /docs", serveStatic("text/html; charset=utf-8", api.DocsPage))
+	mux.HandleFunc("POST /files", h.upload)
+	mux.HandleFunc("GET /files", h.list)
+	mux.HandleFunc("GET /files/{key}", h.download)
+	mux.HandleFunc("GET /files/{key}/url", h.downloadURL)
+	mux.HandleFunc("DELETE /files/{key}", h.delete)
+
+	return recoverer(log, requestLogger(log, mux))
+}
+
+func (h *handler) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxBytes+multipartOverhead)
+	if err := r.ParseMultipartForm(multipartMemory); err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	defer file.Close()
+
+	created, err := h.svc.Upload(r.Context(), usecase.UploadInput{
+		Name: header.Filename,
+		Size: header.Size,
+		Body: file,
+	})
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/files/"+created.Key)
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (h *handler) list(w http.ResponseWriter, r *http.Request) {
+	files, err := h.svc.List(r.Context())
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]domain.File{"files": files})
+}
+
+func (h *handler) download(w http.ResponseWriter, r *http.Request) {
+	body, meta, err := h.svc.Download(r.Context(), r.PathValue("key"))
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	defer body.Close()
+
+	w.Header().Set("Content-Type", meta.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if !meta.LastModified.IsZero() {
+		w.Header().Set("Last-Modified", meta.LastModified.UTC().Format(http.TimeFormat))
+	}
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, body); err != nil {
+		h.log.WarnContext(r.Context(), "download interrupted", "key", meta.Key, "err", err)
+	}
+}
+
+func (h *handler) downloadURL(w http.ResponseWriter, r *http.Request) {
+	url, err := h.svc.DownloadURL(r.Context(), r.PathValue("key"))
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"url":       url.URL,
+		"expiresIn": int(url.ExpiresIn / time.Second),
+	})
+}
+
+func (h *handler) delete(w http.ResponseWriter, r *http.Request) {
+	if err := h.svc.Delete(r.Context(), r.PathValue("key")); err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- errors and responses -------------------------------------------------------
+
+func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	status, msg := statusFor(err)
+	if status == http.StatusInternalServerError {
+		h.log.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	}
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func statusFor(err error) (int, string) {
+	var tooBig *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooBig), errors.Is(err, domain.ErrFileTooLarge):
+		return http.StatusRequestEntityTooLarge, domain.ErrFileTooLarge.Error()
+	case errors.Is(err, domain.ErrContentTypeNotAllowed):
+		return http.StatusUnsupportedMediaType, err.Error()
+	case errors.Is(err, domain.ErrEmptyFile), errors.Is(err, domain.ErrInvalidKey):
+		return http.StatusBadRequest, err.Error()
+	case errors.Is(err, http.ErrMissingFile):
+		return http.StatusBadRequest, `multipart field "file" is required`
+	case errors.Is(err, http.ErrNotMultipart):
+		return http.StatusBadRequest, "request must be multipart/form-data"
+	case errors.Is(err, domain.ErrNotFound):
+		return http.StatusNotFound, err.Error()
+	default:
+		return http.StatusInternalServerError, "internal server error"
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func serveStatic(contentType string, body []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
+	}
+}
