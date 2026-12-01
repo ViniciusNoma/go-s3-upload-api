@@ -3,6 +3,7 @@
 package s3store_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -117,4 +118,49 @@ func TestS3Storage_Contract(t *testing.T) {
 			t.Fatalf("second call: %v", err)
 		}
 	})
+}
+
+// uploadPartViaPresignedURL does exactly what a client does: an HTTP PUT of
+// the raw bytes to the presigned URL, with no AWS credentials involved.
+func uploadPartViaPresignedURL(t *testing.T, s storagetest.MultipartBackend, key, uploadID string, n int32, data []byte) {
+	t.Helper()
+	url, err := s.PresignUploadPart(context.Background(), key, uploadID, n, time.Minute)
+	if err != nil {
+		t.Fatalf("PresignUploadPart: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT part %d: %v", n, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("PUT part %d: status %d: %s", n, resp.StatusCode, body)
+	}
+}
+
+func TestS3Storage_MultipartContract(t *testing.T) {
+	endpoint := startS3(t)
+
+	storagetest.RunMultipart(t,
+		func(t *testing.T) storagetest.MultipartBackend { return newStore(t, endpoint) },
+		uploadPartViaPresignedURL)
+}
+
+func TestS3Storage_ConfigureAbortIncompleteUploads(t *testing.T) {
+	endpoint := startS3(t)
+	s := newStore(t, endpoint)
+	ctx := context.Background()
+
+	if err := s.ConfigureAbortIncompleteUploads(ctx, 2); err != nil {
+		t.Fatalf("ConfigureAbortIncompleteUploads: %v", err)
+	}
+	days, err := s.AbortIncompleteUploadsDays(ctx)
+	if err != nil || days != 2 {
+		t.Fatalf("AbortIncompleteUploadsDays = %d, %v; want 2", days, err)
+	}
 }

@@ -23,10 +23,11 @@ type object struct {
 type Storage struct {
 	mu      sync.RWMutex
 	objects map[string]object
+	uploads map[string]*upload // by upload ID
 }
 
 func New() *Storage {
-	return &Storage{objects: map[string]object{}}
+	return &Storage{objects: map[string]object{}, uploads: map[string]*upload{}}
 }
 
 func (s *Storage) Put(_ context.Context, key string, body io.Reader, size int64, contentType string) error {

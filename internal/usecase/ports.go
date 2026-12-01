@@ -28,3 +28,17 @@ type FileStorage interface {
 type IDGenerator interface {
 	NewID() string
 }
+
+// MultipartStorage is the outbound port for S3-style multipart uploads, where
+// clients send parts straight to the storage through presigned URLs.
+// Implementations must return domain.ErrUploadNotFound for an unknown
+// key/uploadID pair and domain.ErrPartTooSmall when completing with a part
+// other than the last below domain.MinPartSize. ListParts returns every part
+// (pagination is the adapter's job), sorted by part number.
+type MultipartStorage interface {
+	CreateMultipart(ctx context.Context, key, contentType string) (uploadID string, err error)
+	PresignUploadPart(ctx context.Context, key, uploadID string, partNumber int32, ttl time.Duration) (string, error)
+	ListParts(ctx context.Context, key, uploadID string) ([]domain.Part, error)
+	CompleteMultipart(ctx context.Context, key, uploadID string, parts []domain.Part) error
+	AbortMultipart(ctx context.Context, key, uploadID string) error
+}
