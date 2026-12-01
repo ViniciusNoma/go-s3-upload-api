@@ -30,7 +30,6 @@ func NewFiles(storage FileStorage, ids IDGenerator, opts Options) *Files {
 }
 
 type UploadInput struct {
-	Name string // original client file name (only its extension is used)
 	Size int64
 	// Body must be seekable: we read the head to detect the content type and
 	// rewind it. The S3 SDK also relies on Seek for retries.
@@ -60,7 +59,7 @@ func (f *Files) Upload(ctx context.Context, in UploadInput) (domain.File, error)
 	}
 
 	file := domain.File{
-		Key:          domain.NewKey(f.ids.NewID(), in.Name),
+		Key:          domain.NewKey(f.ids.NewID(), contentType),
 		Size:         in.Size,
 		ContentType:  contentType,
 		LastModified: time.Now().UTC(),

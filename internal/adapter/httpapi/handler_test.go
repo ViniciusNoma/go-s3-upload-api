@@ -108,6 +108,29 @@ func TestUpload_Created(t *testing.T) {
 	}
 }
 
+func TestUpload_KeyExtensionComesFromContentNotFromFileName(t *testing.T) {
+	tests := []struct {
+		filename string
+		wantKey  string
+	}{
+		{"photo.png", "abc123.txt"},        // lying extension
+		{"README", "abc123.txt"},           // no extension
+		{"../../etc/passwd", "abc123.txt"}, // path traversal attempt
+	}
+	for _, tt := range tests {
+		t.Run(tt.filename, func(t *testing.T) {
+			rec := do(t, newServer(t, memory.New()), uploadReq(t, "file", tt.filename, []byte("plain text")))
+
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("status = %d, want 201; body=%s", rec.Code, rec.Body)
+			}
+			if got := decode[domain.File](t, rec); got.Key != tt.wantKey || got.ContentType != "text/plain" {
+				t.Errorf("key = %q (%s), want %q (text/plain)", got.Key, got.ContentType, tt.wantKey)
+			}
+		})
+	}
+}
+
 func TestUpload_Errors(t *testing.T) {
 	tests := []struct {
 		name       string

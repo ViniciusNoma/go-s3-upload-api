@@ -67,6 +67,8 @@ func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.MultipartForm.RemoveAll()
 
+	// The client file name is ignored on purpose: the key extension comes from
+	// the detected content type.
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		h.writeError(w, r, err)
@@ -75,7 +77,6 @@ func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 
 	created, err := h.svc.Upload(r.Context(), usecase.UploadInput{
-		Name: header.Filename,
 		Size: header.Size,
 		Body: file,
 	})

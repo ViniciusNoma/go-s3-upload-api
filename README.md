@@ -122,7 +122,7 @@ Coverage: domain 100%, config 100%, httpapi 96%, usecase 90%, s3store 86%.
 ## Security decisions
 
 - **Content type is detected from the bytes** (magic numbers), never from the extension or the client's `Content-Type`: HTML renamed to `.png` is rejected with `415`.
-- **Keys are generated server-side** (random ID + sanitized extension): no path traversal, no collisions, no guessable keys.
+- **Keys are generated server-side** (random ID + extension of the detected content type): the extension always matches the content, and since the client file name is ignored there is no path traversal, no collisions and no guessable keys.
 - **Size limit enforced before reading the body** (`http.MaxBytesReader`), so huge uploads are never buffered.
 - Downloads send `X-Content-Type-Options: nosniff`; `500` errors never leak internal details.
 - Final image is **distroless and non-root**, with no shell.

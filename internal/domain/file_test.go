@@ -40,23 +40,25 @@ func TestUploadPolicy_Validate(t *testing.T) {
 
 func TestNewKey(t *testing.T) {
 	tests := []struct {
-		name         string
-		id           string
-		originalName string
-		want         string
+		name        string
+		contentType string
+		want        string
 	}{
-		{"keeps the extension", "abc123", "photo.png", "abc123.png"},
-		{"lowercases the extension", "abc123", "PHOTO.JPG", "abc123.jpg"},
-		{"no extension", "abc123", "README", "abc123"},
-		{"ignores directories in the name", "abc123", "../../etc/passwd", "abc123"},
-		{"strips odd characters from the extension", "abc123", "x.p$n%g", "abc123.png"},
-		{"drops overly long extensions", "abc123", "a." + strings.Repeat("x", 20), "abc123"},
+		{"png", "image/png", "abc123.png"},
+		{"jpeg uses the canonical .jpg", "image/jpeg", "abc123.jpg"},
+		{"gif", "image/gif", "abc123.gif"},
+		{"webp", "image/webp", "abc123.webp"},
+		{"pdf", "application/pdf", "abc123.pdf"},
+		{"plain text", "text/plain", "abc123.txt"},
+		{"content type is normalized first", "TEXT/PLAIN; charset=utf-8", "abc123.txt"},
+		{"unknown type gets no extension", "application/zip", "abc123"},
+		{"empty type gets no extension", "", "abc123"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := domain.NewKey(tt.id, tt.originalName)
+			got := domain.NewKey("abc123", tt.contentType)
 			if got != tt.want {
-				t.Fatalf("NewKey(%q, %q) = %q, want %q", tt.id, tt.originalName, got, tt.want)
+				t.Fatalf("NewKey(abc123, %q) = %q, want %q", tt.contentType, got, tt.want)
 			}
 			if err := domain.ValidateKey(got); err != nil {
 				t.Fatalf("NewKey produced an invalid key %q: %v", got, err)

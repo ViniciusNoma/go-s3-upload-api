@@ -3,7 +3,6 @@ package domain
 
 import (
 	"errors"
-	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -52,23 +51,30 @@ func NormalizeContentType(ct string) string {
 	return strings.ToLower(strings.TrimSpace(ct))
 }
 
-const (
-	maxKeyLen = 256
-	maxExtLen = 10
-)
+const maxKeyLen = 256
 
-var (
-	validKey   = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-	nonAlnumRe = regexp.MustCompile(`[^a-z0-9]`)
-)
+var validKey = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// extensions maps detected content types to their canonical file extension.
+// An explicit table is used instead of mime.ExtensionsByType, whose results
+// depend on the host's mime database (e.g. image/jpeg may yield ".jfif").
+var extensions = map[string]string{
+	"image/png":       "png",
+	"image/jpeg":      "jpg",
+	"image/gif":       "gif",
+	"image/webp":      "webp",
+	"application/pdf": "pdf",
+	"text/plain":      "txt",
+}
 
 // NewKey builds the object key from a server-generated ID and the extension
-// of the original file name. The client-supplied name never becomes the key,
-// which prevents path traversal and collisions.
-func NewKey(id, originalName string) string {
-	ext := strings.ToLower(path.Ext(path.Base(originalName)))
-	ext = nonAlnumRe.ReplaceAllString(ext, "")
-	if ext == "" || len(ext) > maxExtLen {
+// of the detected content type. Nothing the client sends (file name or
+// declared type) reaches the key, so the extension always matches the
+// content, and path traversal or collisions are impossible.
+// Types without a known extension produce a bare ID.
+func NewKey(id, contentType string) string {
+	ext, ok := extensions[NormalizeContentType(contentType)]
+	if !ok {
 		return id
 	}
 	return id + "." + ext

@@ -39,6 +39,12 @@ expect_status 200 "presigned URL" "$API/files/$KEY/url"
 URL=$(sed -E 's/.*"url":"([^"]+)".*/\1/' "$TMP/body" | sed 's/\\u0026/\&/g')
 expect_status 200 "direct download from storage via presigned URL" "$URL"
 
+cp "$(dirname "$0")/../testdata/sample.pdf" "$TMP/photo.png"
+expect_status 201 "PDF named .png is stored with a .pdf key" -F "file=@$TMP/photo.png" "$API/files"
+PDFKEY=$(sed -E 's/.*"key":"([^"]+)".*/\1/' "$TMP/body")
+[[ "$PDFKEY" == *.pdf ]] && pass "key extension follows the content: $PDFKEY" || fail "expected a .pdf key, got $PDFKEY"
+expect_status 204 "delete PDF" -X DELETE "$API/files/$PDFKEY"
+
 printf '<html><script>alert(1)</script></html>' > "$TMP/evil.png"
 expect_status 415 "HTML disguised as .png is rejected" -F "file=@$TMP/evil.png" "$API/files"
 

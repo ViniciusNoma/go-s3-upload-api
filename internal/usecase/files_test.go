@@ -44,8 +44,8 @@ func newService(t *testing.T) (*usecase.Files, *memory.Storage) {
 	return svc, store
 }
 
-func upload(name string, content []byte) usecase.UploadInput {
-	return usecase.UploadInput{Name: name, Size: int64(len(content)), Body: bytes.NewReader(content)}
+func upload(content []byte) usecase.UploadInput {
+	return usecase.UploadInput{Size: int64(len(content)), Body: bytes.NewReader(content)}
 }
 
 // --- Upload -------------------------------------------------------------------
@@ -54,7 +54,7 @@ func TestUpload_StoresFileWithGeneratedKeyAndDetectedType(t *testing.T) {
 	svc, store := newService(t)
 	ctx := context.Background()
 
-	file, err := svc.Upload(ctx, upload("Photo.PNG", pngHeader))
+	file, err := svc.Upload(ctx, upload(pngHeader))
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestUpload_DetectsTypeFromContentNotFromName(t *testing.T) {
 	svc, _ := newService(t)
 
 	// HTML disguised as PNG must be rejected.
-	_, err := svc.Upload(context.Background(), upload("innocent.png", []byte("<html><script>alert(1)</script></html>")))
+	_, err := svc.Upload(context.Background(), upload([]byte("<html><script>alert(1)</script></html>")))
 	if !errors.Is(err, domain.ErrContentTypeNotAllowed) {
 		t.Fatalf("err = %v, want ErrContentTypeNotAllowed", err)
 	}
@@ -99,8 +99,8 @@ func TestUpload_RejectsInvalidFilesWithoutStoring(t *testing.T) {
 		input   usecase.UploadInput
 		wantErr error
 	}{
-		{"empty", upload("a.txt", nil), domain.ErrEmptyFile},
-		{"too large", upload("a.txt", bytes.Repeat([]byte("a"), 1<<20+1)), domain.ErrFileTooLarge},
+		{"empty", upload(nil), domain.ErrEmptyFile},
+		{"too large", upload(bytes.Repeat([]byte("a"), 1<<20+1)), domain.ErrFileTooLarge},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -121,7 +121,7 @@ func TestUpload_PropagatesStorageError(t *testing.T) {
 	svc := usecase.NewFiles(failingStorage{}, fixedID("x"), usecase.Options{
 		Policy: domain.UploadPolicy{MaxBytes: 1 << 20, AllowedContentTypes: []string{"text/plain"}},
 	})
-	_, err := svc.Upload(context.Background(), upload("a.txt", []byte("hello")))
+	_, err := svc.Upload(context.Background(), upload([]byte("hello")))
 	if !errors.Is(err, errBoom) {
 		t.Fatalf("err = %v, want errBoom", err)
 	}
@@ -166,7 +166,7 @@ func TestFullLifecycle(t *testing.T) {
 	svc, _ := newService(t)
 	ctx := context.Background()
 
-	file, err := svc.Upload(ctx, upload("notes.txt", []byte("hello world")))
+	file, err := svc.Upload(ctx, upload([]byte("hello world")))
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
