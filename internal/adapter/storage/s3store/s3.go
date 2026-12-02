@@ -17,6 +17,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/domain"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/usecase"
 )
 
 type Options struct {
@@ -129,27 +130,31 @@ func (s *Storage) Stat(ctx context.Context, key string) (domain.File, error) {
 	}, nil
 }
 
-// List returns objects in lexicographic order (guaranteed by ListObjectsV2).
-func (s *Storage) List(ctx context.Context, prefix string) ([]domain.File, error) {
-	files := []domain.File{}
-	p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
-		Bucket: aws.String(s.bucket),
-		Prefix: aws.String(prefix),
-	})
-	for p.HasMorePages() {
-		page, err := p.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list objects: %w", err)
-		}
-		for _, o := range page.Contents {
-			files = append(files, domain.File{
-				Key:          aws.ToString(o.Key),
-				Size:         aws.ToInt64(o.Size),
-				LastModified: aws.ToTime(o.LastModified),
-			})
-		}
+// List returns one page of objects in lexicographic order (guaranteed by
+// ListObjectsV2). StartAfter makes every page cost the same, wherever it is:
+// S3 starts right after that key instead of skipping from the beginning.
+func (s *Storage) List(ctx context.Context, opts usecase.ListOptions) (usecase.ListPage, error) {
+	in := &s3.ListObjectsV2Input{
+		Bucket:  aws.String(s.bucket),
+		Prefix:  aws.String(opts.Prefix),
+		MaxKeys: aws.Int32(int32(opts.Limit)),
 	}
-	return files, nil
+	if opts.After != "" {
+		in.StartAfter = aws.String(opts.After)
+	}
+	out, err := s.client.ListObjectsV2(ctx, in)
+	if err != nil {
+		return usecase.ListPage{}, fmt.Errorf("list objects: %w", err)
+	}
+	files := make([]domain.File, 0, len(out.Contents))
+	for _, o := range out.Contents {
+		files = append(files, domain.File{
+			Key:          aws.ToString(o.Key),
+			Size:         aws.ToInt64(o.Size),
+			LastModified: aws.ToTime(o.LastModified),
+		})
+	}
+	return usecase.ListPage{Files: files, More: aws.ToBool(out.IsTruncated)}, nil
 }
 
 func (s *Storage) Delete(ctx context.Context, key string) error {

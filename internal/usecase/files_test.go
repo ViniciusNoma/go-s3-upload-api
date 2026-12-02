@@ -109,9 +109,9 @@ func TestUpload_RejectsInvalidFilesWithoutStoring(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErr)
 			}
-			files, _ := store.List(context.Background(), "")
-			if len(files) != 0 {
-				t.Fatalf("nothing should have been stored, got %d file(s)", len(files))
+			page, _ := store.List(context.Background(), usecase.ListOptions{Limit: 10})
+			if len(page.Files) != 0 {
+				t.Fatalf("nothing should have been stored, got %d file(s)", len(page.Files))
 			}
 		})
 	}
@@ -171,9 +171,9 @@ func TestFullLifecycle(t *testing.T) {
 		t.Fatalf("Upload: %v", err)
 	}
 
-	files, err := svc.List(ctx)
-	if err != nil || len(files) != 1 || files[0].Key != file.Key {
-		t.Fatalf("List = %+v, %v; want [%s]", files, err, file.Key)
+	page, err := svc.List(ctx, usecase.ListInput{})
+	if err != nil || len(page.Files) != 1 || page.Files[0].Key != file.Key || page.NextCursor != "" {
+		t.Fatalf("List = %+v, %v; want [%s] and no next cursor", page, err, file.Key)
 	}
 
 	body, meta, err := svc.Download(ctx, file.Key)

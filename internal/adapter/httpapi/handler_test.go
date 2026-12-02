@@ -28,8 +28,8 @@ func (f fixedID) NewID() string { return string(f) }
 
 type brokenStorage struct{ *memory.Storage }
 
-func (brokenStorage) List(context.Context, string) ([]domain.File, error) {
-	return nil, errors.New("s3 is down")
+func (brokenStorage) List(context.Context, usecase.ListOptions) (usecase.ListPage, error) {
+	return usecase.ListPage{}, errors.New("s3 is down")
 }
 
 const maxBytes = 1024
@@ -206,7 +206,7 @@ func TestList(t *testing.T) {
 
 func TestList_EmptyIsArrayNotNull(t *testing.T) {
 	rec := do(t, newServer(t, memory.New()), httptest.NewRequest(http.MethodGet, "/files", nil))
-	if body := rec.Body.String(); body != "{\"files\":[]}\n" {
+	if body := rec.Body.String(); body != "{\"files\":[],\"nextCursor\":null}\n" {
 		t.Errorf("body = %q", body)
 	}
 }

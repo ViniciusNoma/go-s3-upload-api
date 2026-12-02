@@ -21,7 +21,7 @@ import (
 type FileService interface {
 	Upload(ctx context.Context, in usecase.UploadInput) (domain.File, error)
 	Download(ctx context.Context, key string) (io.ReadCloser, domain.File, error)
-	List(ctx context.Context) ([]domain.File, error)
+	List(ctx context.Context, in usecase.ListInput) (usecase.FilesPage, error)
 	Delete(ctx context.Context, key string) error
 	DownloadURL(ctx context.Context, key string) (usecase.DownloadURL, error)
 }
@@ -97,12 +97,27 @@ func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	files, err := h.svc.List(r.Context())
+	q := r.URL.Query()
+	in := usecase.ListInput{Cursor: q.Get("cursor")}
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			h.writeError(w, r, domain.ErrInvalidPageSize)
+			return
+		}
+		in.Limit = n
+	}
+
+	page, err := h.svc.List(r.Context(), in)
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string][]domain.File{"files": files})
+	var next *string // null on the last page
+	if page.NextCursor != "" {
+		next = &page.NextCursor
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": page.Files, "nextCursor": next})
 }
 
 func (h *handler) download(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +179,8 @@ func statusFor(err error) (int, string) {
 		return http.StatusUnsupportedMediaType, err.Error()
 	case errors.Is(err, domain.ErrEmptyFile), errors.Is(err, domain.ErrInvalidKey),
 		errors.Is(err, domain.ErrInvalidUploadID), errors.Is(err, domain.ErrInvalidPartNumber),
-		errors.Is(err, errBadJSON):
+		errors.Is(err, errBadJSON), errors.Is(err, domain.ErrInvalidPageSize),
+		errors.Is(err, domain.ErrInvalidCursor):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, http.ErrMissingFile):
 		return http.StatusBadRequest, `multipart field "file" is required`

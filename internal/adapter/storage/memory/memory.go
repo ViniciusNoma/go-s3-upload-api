@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/domain"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/usecase"
 )
 
 type object struct {
@@ -66,17 +67,20 @@ func (s *Storage) Stat(_ context.Context, key string) (domain.File, error) {
 	return o.meta, nil
 }
 
-func (s *Storage) List(_ context.Context, prefix string) ([]domain.File, error) {
+func (s *Storage) List(_ context.Context, opts usecase.ListOptions) (usecase.ListPage, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	files := []domain.File{}
+	matching := []domain.File{}
 	for k, o := range s.objects {
-		if strings.HasPrefix(k, prefix) {
-			files = append(files, o.meta)
+		if strings.HasPrefix(k, opts.Prefix) && k > opts.After {
+			matching = append(matching, o.meta)
 		}
 	}
-	slices.SortFunc(files, func(a, b domain.File) int { return strings.Compare(a.Key, b.Key) })
-	return files, nil
+	slices.SortFunc(matching, func(a, b domain.File) int { return strings.Compare(a.Key, b.Key) })
+	if len(matching) > opts.Limit {
+		return usecase.ListPage{Files: matching[:opts.Limit], More: true}, nil
+	}
+	return usecase.ListPage{Files: matching}, nil
 }
 
 func (s *Storage) Delete(_ context.Context, key string) error {

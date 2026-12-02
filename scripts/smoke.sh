@@ -51,6 +51,39 @@ expect_status 415 "HTML disguised as .png is rejected" -F "file=@$TMP/evil.png" 
 expect_status 204 "delete" -X DELETE "$API/files/$KEY"
 expect_status 404 "download after delete" "$API/files/$KEY"
 
+# --- Cursor pagination on GET /files ---
+echo "Pagination"
+PAGE_KEYS=()
+for i in 1 2 3; do
+  printf 'page item %s' "$i" > "$TMP/page-$i.txt"
+  expect_status 201 "upload file $i for pagination" -F "file=@$TMP/page-$i.txt" "$API/files"
+  PAGE_KEYS+=("$(jq -r .key "$TMP/body")")
+done
+
+expect_status 200 "first page with limit=2" "$API/files?limit=2"
+[[ "$(jq '.files | length' "$TMP/body")" == 2 && "$(jq -r .nextCursor "$TMP/body")" != null ]] \
+  && pass "first page has 2 files and a next cursor" || fail "first page should have 2 files and a next cursor"
+
+# Walk every page (the bucket may hold files from earlier runs).
+: > "$TMP/walked.txt"; CURSOR=""; PAGES=0
+while :; do
+  expect_status 200 "page $((PAGES + 1))" "$API/files?limit=2${CURSOR:+&cursor=$CURSOR}" >/dev/null
+  jq -r '.files[].key' "$TMP/body" >> "$TMP/walked.txt"
+  PAGES=$((PAGES + 1))
+  CURSOR=$(jq -r '.nextCursor // empty' "$TMP/body")
+  [[ -z "$CURSOR" || $PAGES -ge 1000 ]] && break
+done
+[[ "$(sort "$TMP/walked.txt" | uniq -d | wc -l | tr -d ' ')" == 0 ]] && pass "walked $PAGES pages without repeated keys" || fail "a key repeated across pages"
+for k in "${PAGE_KEYS[@]}"; do grep -qx "$k" "$TMP/walked.txt" || fail "uploaded $k is missing from the pages"; done
+pass "every uploaded file appears exactly once"
+[[ "$(sort "$TMP/walked.txt")" == "$(cat "$TMP/walked.txt")" ]] && pass "keys come sorted across pages" || fail "keys are not sorted across pages"
+
+expect_status 400 "invalid limit is refused" "$API/files?limit=0"
+expect_status 400 "invalid cursor is refused" "$API/files?cursor=%25%25%25"
+for k in "${PAGE_KEYS[@]}"; do expect_status 204 "delete $k" -X DELETE "$API/files/$k" >/dev/null; done
+pass "pagination files cleaned up"
+
+
 # --- Multipart upload: parts go straight to the storage via presigned URLs ---
 echo "Multipart upload"
 command -v jq >/dev/null || fail "jq is required for the multipart checks"

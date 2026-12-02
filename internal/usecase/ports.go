@@ -19,7 +19,7 @@ type FileStorage interface {
 	Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) error
 	Get(ctx context.Context, key string) (io.ReadCloser, domain.File, error)
 	Stat(ctx context.Context, key string) (domain.File, error)
-	List(ctx context.Context, prefix string) ([]domain.File, error)
+	List(ctx context.Context, opts ListOptions) (ListPage, error)
 	Delete(ctx context.Context, key string) error
 	PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
 }
@@ -41,4 +41,18 @@ type MultipartStorage interface {
 	ListParts(ctx context.Context, key, uploadID string) ([]domain.Part, error)
 	CompleteMultipart(ctx context.Context, key, uploadID string, parts []domain.Part) error
 	AbortMultipart(ctx context.Context, key, uploadID string) error
+}
+
+// ListOptions selects one page of objects, in lexicographic key order.
+type ListOptions struct {
+	Prefix string // only keys starting with this prefix
+	After  string // only keys strictly after this one ("" = from the start)
+	Limit  int    // page size, 1..domain.MaxPageSize
+}
+
+// ListPage is one page of a listing. More reports whether keys exist after
+// the last one returned, so callers know whether to ask for another page.
+type ListPage struct {
+	Files []domain.File // never nil
+	More  bool
 }

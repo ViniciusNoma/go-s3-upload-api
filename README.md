@@ -28,11 +28,25 @@ The spec is **spec-first and tested**: every response produced by the HTTP tests
 | Method | Route | Description | Responses |
 |---|---|---|---|
 | `POST` | `/files` | Upload (`multipart/form-data`, field `file`) | `201`, `400`, `413`, `415` |
-| `GET` | `/files` | List files | `200` |
+| `GET` | `/files?limit=&cursor=` | List files, one page at a time (cursor pagination) | `200`, `400` |
 | `GET` | `/files/{key}` | Download (streamed) | `200`, `400`, `404` |
 | `GET` | `/files/{key}/url` | Presigned URL to download straight from S3 | `200`, `404` |
 | `DELETE` | `/files/{key}` | Delete a file | `204`, `404` |
 | `GET` | `/healthz` | Liveness probe | `200` |
+
+### Pagination
+
+`GET /files` uses **cursor pagination**: pass a page's `nextCursor` as `cursor` to get the next page (`null` means the last page). `limit` defaults to 50, up to 1000.
+
+```bash
+curl "localhost:8080/files?limit=2"
+# {"files":[...2 files],"nextCursor":"YWJjMTIz..."}
+
+curl "localhost:8080/files?limit=2&cursor=YWJjMTIz..."
+# {"files":[...],"nextCursor":null}
+```
+
+Why cursors instead of offsets: S3 lists keys *after* a given key (`StartAfter`), so each page costs the same however deep the client goes, while an offset would mean listing and discarding everything before it. Cursors also keep pages stable when files are added or removed in between (offsets would skip or repeat items). The trade-off: no "jump to page 37" or total count, which a file API does not need. Keys are random, so the order is by key, not by date.
 
 ### Multipart uploads (large files)
 
