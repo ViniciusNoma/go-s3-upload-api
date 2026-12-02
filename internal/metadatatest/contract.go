@@ -332,6 +332,8 @@ func Run(t *testing.T, newRepo Factory) {
 			t.Fatalf("got %d records, More %v; want 2 and false", len(p.Records), p.More)
 		}
 	})
+
+	runClaim(t, newRepo)
 }
 
 // assertRecord compares records field by field. Times are compared with
@@ -342,7 +344,7 @@ func assertRecord(t *testing.T, what string, got, want domain.FileRecord) {
 		got.OriginalName == want.OriginalName && got.ContentType == want.ContentType &&
 		got.Size == want.Size && got.Status == want.Status && got.UploadID == want.UploadID &&
 		got.CreatedAt.Equal(want.CreatedAt) && got.UpdatedAt.Equal(want.UpdatedAt) &&
-		got.DeletedAt.Equal(want.DeletedAt)
+		got.DeletedAt.Equal(want.DeletedAt) && got.PurgedAt.Equal(want.PurgedAt)
 	if !same {
 		t.Fatalf("%s:\n got  %+v\n want %+v", what, got, want)
 	}

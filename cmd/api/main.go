@@ -79,6 +79,19 @@ func run(logger *slog.Logger) error {
 		Log:        logger,
 	})
 
+	// --- background work ---
+	if cfg.ReconcileInterval > 0 {
+		reconciler := usecase.NewReconciler(store, store, repo, usecase.ReconcileOptions{
+			StaleAfter: cfg.ReconcileStaleAfter,
+			// Same horizon as the bucket lifecycle rule for unfinished uploads.
+			AbandonAfter: time.Duration(cfg.MultipartAbortAfterDays) * 24 * time.Hour,
+			Log:          logger,
+		})
+		go reconciler.Run(ctx, cfg.ReconcileInterval) // stops with ctx on shutdown
+	} else {
+		logger.Warn("reconciler is off: interrupted writes are not repaired")
+	}
+
 	// --- driving (inbound) adapter ---
 	srv := &http.Server{
 		Addr: ":" + cfg.Port,

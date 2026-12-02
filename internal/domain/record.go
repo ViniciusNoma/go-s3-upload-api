@@ -90,6 +90,9 @@ type FileRecord struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	DeletedAt    time.Time // zero unless Status is StatusDeleted
+	// PurgedAt is when the storage was cleaned for a failed or deleted file
+	// (object removed, multipart upload aborted); zero while that is pending.
+	PurgedAt time.Time
 }
 
 // ErrInvalidID means a public file ID is malformed.

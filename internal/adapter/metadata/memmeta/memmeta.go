@@ -16,15 +16,18 @@ import (
 type Repository struct {
 	now func() time.Time
 
-	mu    sync.Mutex
-	byID  map[string]domain.FileRecord
-	byKey map[string]string // key -> ID, to reject a taken key like a UNIQUE index
+	mu      sync.Mutex
+	byID    map[string]domain.FileRecord
+	byKey   map[string]string    // key -> ID, to reject a taken key like a UNIQUE index
+	claimed map[string]time.Time // ID -> end of its reconciler lease
 }
 
 var _ usecase.FileRepository = (*Repository)(nil)
 
 func New(now func() time.Time) *Repository {
-	return &Repository{now: now, byID: map[string]domain.FileRecord{}, byKey: map[string]string{}}
+	return &Repository{
+		now: now, byID: map[string]domain.FileRecord{}, byKey: map[string]string{}, claimed: map[string]time.Time{},
+	}
 }
 
 // timestamp matches Postgres: microsecond precision, UTC.
@@ -87,6 +90,7 @@ func (r *Repository) Transition(_ context.Context, c usecase.StatusChange) (doma
 		rec.DeletedAt = now
 	}
 	r.byID[c.ID] = rec
+	delete(r.claimed, c.ID)
 	return rec, nil
 }
 
@@ -117,4 +121,62 @@ func afterCursor(rec domain.FileRecord, c domain.Cursor) bool {
 		return rec.CreatedAt.Before(c.CreatedAt)
 	}
 	return rec.ID < c.ID
+}
+
+func (r *Repository) ClaimStale(_ context.Context, opts usecase.ClaimOptions) ([]domain.FileRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.timestamp()
+	staleBefore := now.Add(-opts.StaleAfter)
+	var out []domain.FileRecord
+	for id, rec := range r.byID {
+		if !needsReconcile(rec) || rec.UpdatedAt.After(staleBefore) {
+			continue
+		}
+		if until, ok := r.claimed[id]; ok && until.After(now) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	slices.SortFunc(out, func(a, b domain.FileRecord) int {
+		return cmp.Or(a.UpdatedAt.Compare(b.UpdatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	if len(out) > opts.Limit {
+		out = out[:opts.Limit]
+	}
+	for _, rec := range out {
+		r.claimed[rec.ID] = now.Add(opts.Lease)
+	}
+	return out, nil
+}
+
+// needsReconcile mirrors the files_reconcile_idx predicate in Postgres.
+func needsReconcile(rec domain.FileRecord) bool {
+	switch rec.Status {
+	case domain.StatusPending, domain.StatusUploading:
+		return true
+	case domain.StatusFailed, domain.StatusDeleted:
+		return rec.PurgedAt.IsZero()
+	}
+	return false
+}
+
+func (r *Repository) MarkPurged(_ context.Context, id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	rec, ok := r.byID[id]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if rec.Status != domain.StatusFailed && rec.Status != domain.StatusDeleted {
+		return domain.ErrStatusConflict
+	}
+	if rec.PurgedAt.IsZero() {
+		rec.PurgedAt = r.timestamp()
+		r.byID[id] = rec
+	}
+	delete(r.claimed, id)
+	return nil
 }

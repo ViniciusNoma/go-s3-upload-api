@@ -16,7 +16,8 @@ Dependency rule: `adapter → usecase → domain`. The core never imports HTTP, 
 | `internal/adapter/storage/memory/` | In-memory `FileStorage`, used as the test fake. |
 | `internal/ratelimit/` | Rate limit policy, sliding window math (`Evaluate`) and the `Limiter` port; contract suite in `ratelimittest`. |
 | `internal/adapter/ratelimit/` | `memlimit` (per instance) and `redislimit` (atomic Lua script, Redis time). The HTTP middleware fails open on limiter errors. |
-| `internal/adapter/metadata/` | `FileRepository`: `memmeta` (fake) and `pgmeta` (Postgres, pgx). Status changes are compare-and-set; timestamps come from an injected clock. `pgmeta.Migrate` applies `migrations/*.sql` (embedded) under an advisory lock. Picked by `METADATA_DRIVER` in `newMetadata`. |
+| `internal/adapter/metadata/` | `FileRepository`: `memmeta` (fake) and `pgmeta` (Postgres, pgx). Status changes are compare-and-set; timestamps come from an injected clock. `ClaimStale` (`FOR UPDATE SKIP LOCKED` + `claimed_until` lease) and `MarkPurged` serve the reconciler. `pgmeta.Migrate` applies `migrations/*.sql` (embedded) under an advisory lock. Picked by `METADATA_DRIVER` in `newMetadata`. |
+| `internal/usecase/reconcile.go` | `Reconciler`: repairs rows left by interrupted writes (stale `pending`/`uploading` → `ready` or `failed`; storage of `failed`/`deleted` rows removed, then `purged_at`). Started in `main` every `RECONCILE_INTERVAL`. |
 | `internal/metadatatest/` | Contract suite every `FileRepository` must pass (memory and Postgres). |
 | `internal/storagetest/` | Contract suites every storage must pass, memory and S3: `Run` (FileStorage) and `RunMultipart` (MultipartStorage, parts sent via real presigned PUTs on S3). |
 | `api/` | `openapi.yaml` (the API contract) + `docs.html`, embedded with `go:embed`. |

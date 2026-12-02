@@ -28,6 +28,9 @@ type Config struct {
 	MetadataDriver string // postgres | memory; defaults to memory only with memory storage
 	DatabaseURL    string // required when MetadataDriver is postgres
 
+	ReconcileInterval   time.Duration // how often the reconciler runs; 0 = off
+	ReconcileStaleAfter time.Duration // rows untouched this long are reconciled
+
 	S3Region         string
 	S3Bucket         string
 	S3Endpoint       string // empty = real AWS; set = RustFS/MinIO/LocalStack
@@ -110,6 +113,12 @@ func Load() (Config, error) {
 	}
 	if err := loadMetadata(&cfg); err != nil {
 		return cfg, err
+	}
+	if cfg.ReconcileInterval, err = time.ParseDuration(getEnv("RECONCILE_INTERVAL", "1m")); err != nil || cfg.ReconcileInterval < 0 {
+		return cfg, fmt.Errorf("invalid RECONCILE_INTERVAL (e.g. 1m, 30s; 0 turns the reconciler off)")
+	}
+	if cfg.ReconcileStaleAfter, err = time.ParseDuration(getEnv("RECONCILE_STALE_AFTER", "15m")); err != nil || cfg.ReconcileStaleAfter <= 0 {
+		return cfg, fmt.Errorf("invalid RECONCILE_STALE_AFTER (e.g. 15m)")
 	}
 
 	switch cfg.StorageDriver {

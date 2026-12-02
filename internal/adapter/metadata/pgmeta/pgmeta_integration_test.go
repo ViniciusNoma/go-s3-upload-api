@@ -86,8 +86,8 @@ func TestMigrate(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
 			t.Fatalf("count migrations: %v", err)
 		}
-		if applied != 1 {
-			t.Fatalf("%d migrations recorded, want 1", applied)
+		if applied != 2 {
+			t.Fatalf("%d migrations recorded, want 2", applied)
 		}
 	})
 
@@ -96,8 +96,7 @@ func TestMigrate(t *testing.T) {
 		var check string
 		err := pool.QueryRow(ctx, `
 			SELECT pg_get_constraintdef(oid) FROM pg_constraint
-			WHERE conrelid = 'files'::regclass AND contype = 'c'
-			  AND pg_get_constraintdef(oid) LIKE '%status = ANY%'`).Scan(&check)
+			WHERE conrelid = 'files'::regclass AND conname = 'files_status_check'`).Scan(&check)
 		if err != nil {
 			t.Fatalf("read status constraint: %v", err)
 		}
@@ -120,6 +119,11 @@ func TestMigrate(t *testing.T) {
 			{"unknown status", strings.Repeat("a", 32), "archived", nil},
 			{"deleted without deleted_at", strings.Repeat("b", 32), "deleted", nil},
 			{"deleted_at on a live file", strings.Repeat("c", 32), "ready", &now},
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO files (id, object_key, content_type, status, created_at, updated_at, purged_at)
+			VALUES ($1, $1, 'text/plain', 'ready', now(), now(), now())`, strings.Repeat("d", 32)); err == nil {
+			t.Errorf("purged_at on a ready file: insert succeeded, want a CHECK violation")
 		}
 		for _, b := range bad {
 			_, err := pool.Exec(ctx, `

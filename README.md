@@ -70,7 +70,29 @@ stateDiagram-v2
 - **Original name.** The client file name is stored as `name`, sanitized (base name only, no control characters or quotes, at most 255 bytes), and returned in `Content-Disposition`. It is only displayed: the key is still built from the server ID and the detected type.
 - **Migrations** are embedded SQL files applied on startup inside one transaction under an advisory lock, so several instances can start at once.
 
-Rows left in `pending` or `uploading` by a crash, and objects of `deleted` rows that could not be removed, are not cleaned up yet: a reconciler (`SELECT … FOR UPDATE SKIP LOCKED`) is the next step.
+### Reconciler
+
+The dual write can still be interrupted (a crash, a timeout, the storage failing a cleanup). A background **reconciler** repairs what is left, every `RECONCILE_INTERVAL`, looking only at rows untouched for `RECONCILE_STALE_AFTER` so requests in flight are never disturbed:
+
+| Row | Finds | Does |
+|---|---|---|
+| `pending` | the object exists | → `ready` (only the last step was lost) |
+| `pending` | no object | → `failed` |
+| `uploading` | object assembled, content matches | → `ready` with the real size |
+| `uploading` | object assembled, wrong content | object deleted, → `failed` |
+| `uploading` | storage upload gone (aborted, expired) | → `failed` |
+| `uploading` | upload still open, younger than `MULTIPART_ABORT_AFTER_DAYS` | nothing (parts may still be arriving) |
+| `uploading` | upload open for longer | aborted, → `failed` |
+| `failed` / `deleted`, not purged | leftover object or open upload | removed, row marked purged |
+
+How several instances share the work:
+
+- **`FOR UPDATE SKIP LOCKED` + lease.** One statement picks the oldest rows that need work, skipping rows another instance has locked, and stamps `claimed_until` on them. Concurrent reconcilers get disjoint batches instead of waiting on each other, and the lease keeps the rows reserved after the transaction ends, so no database lock is held while talking to S3. A crashed reconciler only delays its rows until the lease expires. The contract suite runs 6 claimers against 30 rows and checks each row is claimed exactly once; without `SKIP LOCKED` it fails with rows claimed 2 or 3 times.
+- **Compare-and-set moves.** The reconciler moves rows with the same `UPDATE … WHERE status = $from` as the API, so if a client finishes the same file at the same moment, one of them wins and the other skips.
+- **Partial index.** `files_reconcile_idx (updated_at, id) WHERE <needs work>` holds only the rows the reconciler cares about. Ready and purged rows (almost all of them) are not in it, so it stays small and the claim needs no sort.
+- **Purged inline when possible.** `DELETE` and `abort` mark the row purged right after cleaning the storage; the reconciler only gets the cases where that failed. Rows that existed before the reconciler (no `purged_at` yet) are cleaned once on its first run; deleting a missing object is a no-op.
+
+Checked on the compose stack by breaking things on purpose: a stored file moved back to `pending` (as if the API died before `ready`) came back as `ready` with its content, a `pending` row with no object became `failed`, and the rows deleted before the reconciler existed were purged on its first run.
 
 ### Rate limiting
 
@@ -202,6 +224,7 @@ Where to look for each concept in the code. A cross-project index lives on my [G
 | Data integrity | parts must be exactly `1..N` ([`ValidateCompleteParts`](internal/domain/multipart.go)); content checked after assembly ([`verifyContent`](internal/usecase/multipart.go)) |
 | Input security | content type sniffed from bytes ([`detectContentType`](internal/usecase/files.go)); server-generated keys ([`NewKey`](internal/domain/file.go)); client file names sanitized for display only ([`SanitizeName`](internal/domain/record.go)); `MaxBytesReader` and strict JSON |
 | Dual write | row first, then the object, then `ready`: no object without a row ([`Files.Upload`](internal/usecase/files.go), [`Multipart.Complete`](internal/usecase/multipart.go)) |
+| Work queue on Postgres | `FOR UPDATE SKIP LOCKED` + lease column, partial index ([`pgmeta.ClaimStale`](internal/adapter/metadata/pgmeta/pgmeta.go)); repair rules in [`Reconciler`](internal/usecase/reconcile.go) |
 | Hexagonal architecture | ports owned by the use cases ([`ports.go`](internal/usecase/ports.go)); adapter chosen in the [composition root](cmd/api/main.go) |
 | Contract testing | one suite for fake and real storage ([`storagetest`](internal/storagetest)) and metadata ([`metadatatest`](internal/metadatatest)); responses validated against OpenAPI ([`contract_test.go`](internal/adapter/httpapi/contract_test.go)) |
 | Error translation | storage errors mapped to domain errors ([`mapErr`](internal/adapter/storage/s3store/s3.go)); domain errors to HTTP status ([`statusFor`](internal/adapter/httpapi/handler.go)) |
@@ -282,7 +305,7 @@ make test-integration  # + contract suites against real S3, Redis and Postgres i
 make up && make smoke  # e2e against the compose stack
 ```
 
-Coverage: domain 100%, memmeta 100%, httpapi 98%, config 97%, s3store 86%, pgmeta 83%, usecase 82%.
+Coverage: domain 100%, memmeta 100%, httpapi 98%, config 97%, s3store 86%, pgmeta 83%, usecase 81%.
 
 ## Security decisions
 
@@ -300,6 +323,8 @@ Coverage: domain 100%, memmeta 100%, httpapi 98%, config 97%, s3store 86%, pgmet
 | `STORAGE_DRIVER` | `s3` | `s3` (AWS or any S3-compatible server) or `memory` (no external storage) |
 | `METADATA_DRIVER` | `postgres` (`memory` with memory storage) | where file records live: `postgres` or `memory` |
 | `DATABASE_URL` | — (required for `postgres`) | e.g. `postgres://api:api@postgres:5432/files?sslmode=disable`; migrations run on startup |
+| `RECONCILE_INTERVAL` | `1m` | how often the reconciler runs; `0` turns it off (compose uses `10s`) |
+| `RECONCILE_STALE_AFTER` | `15m` | rows untouched this long are reconciled (compose uses `1m`) |
 | `S3_BUCKET` | — (required for `s3`) | bucket (created on startup if missing) |
 | `S3_REGION` | `us-east-1` | |
 | `S3_ENDPOINT` | empty (AWS) | S3-compatible endpoint |

@@ -56,11 +56,28 @@ type MultipartStorage interface {
 //     domain.ErrNotFound or domain.ErrStatusConflict.
 //   - List returns records in one status, newest first (ties broken by ID,
 //     descending), using keyset pagination.
+//   - ClaimStale reserves, for opts.Lease, up to opts.Limit records not
+//     touched for opts.StaleAfter that need the reconciler: pending or
+//     uploading, or failed/deleted with PurgedAt still zero. Oldest first.
+//     Records already reserved are skipped, so concurrent callers (several
+//     instances) never get the same record. A Transition releases it.
+//   - MarkPurged records that the storage of a failed or deleted record was
+//     cleaned. It keeps the first time when called again; other statuses
+//     return domain.ErrStatusConflict, unknown IDs domain.ErrNotFound.
 type FileRepository interface {
 	Create(ctx context.Context, rec domain.FileRecord) (domain.FileRecord, error)
 	Get(ctx context.Context, id string) (domain.FileRecord, error)
 	Transition(ctx context.Context, change StatusChange) (domain.FileRecord, error)
 	List(ctx context.Context, opts RecordListOptions) (RecordPage, error)
+	ClaimStale(ctx context.Context, opts ClaimOptions) ([]domain.FileRecord, error)
+	MarkPurged(ctx context.Context, id string) error
+}
+
+// ClaimOptions selects the records left behind for the reconciler.
+type ClaimOptions struct {
+	StaleAfter time.Duration // untouched for at least this long
+	Lease      time.Duration // how long claimed records stay reserved
+	Limit      int
 }
 
 // StatusChange moves a record from one status to another. UploadID and Size

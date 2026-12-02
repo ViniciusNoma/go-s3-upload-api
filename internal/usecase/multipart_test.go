@@ -398,8 +398,8 @@ func TestMultipartAbort(t *testing.T) {
 	if err := env.svc.Abort(ctx, up.ID); err != nil {
 		t.Fatalf("Abort: %v", err)
 	}
-	if s := env.status(t, up.ID); s != domain.StatusFailed {
-		t.Errorf("status = %s, want failed", s)
+	if got := mustGet(t, env.repo, up.ID); got.Status != domain.StatusFailed || got.PurgedAt.IsZero() {
+		t.Errorf("record = %+v, want failed and purged", got)
 	}
 	if _, err := env.store.ListParts(ctx, rec.Key, rec.UploadID); !errors.Is(err, domain.ErrUploadNotFound) {
 		t.Errorf("parts should be discarded, ListParts err = %v", err)
