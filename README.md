@@ -1,14 +1,14 @@
 # go-s3-upload-api
 
-A Go REST API to upload, download and manage files on **Amazon S3**-compatible storage, built with **Clean Architecture** and **TDD**.
+A Go REST API to upload, download and manage files on **Amazon S3**-compatible storage, with file metadata in **Postgres**, built with **Clean Architecture** and **TDD**.
 
-The whole stack runs locally with a single command, using [RustFS](https://github.com/rustfs/rustfs) (an S3-compatible drop-in for MinIO) instead of AWS. Pointing it at real AWS is just a matter of environment variables.
+The whole stack runs locally with a single command, using [RustFS](https://github.com/rustfs/rustfs) (an S3-compatible drop-in for MinIO) instead of AWS, plus Postgres and Redis. Pointing it at real AWS is just a matter of environment variables.
 
 ```bash
 docker compose up -d --build
 ```
 
-No Docker? Run it with in-memory storage (files are lost on restart, presigned URLs are not downloadable):
+No Docker? Run it with in-memory storage and metadata (files are lost on restart, presigned URLs are not downloadable):
 
 ```bash
 make run-memory
@@ -28,15 +28,15 @@ The spec is **spec-first and tested**: every response produced by the HTTP tests
 | Method | Route | Description | Responses |
 |---|---|---|---|
 | `POST` | `/files` | Upload (`multipart/form-data`, field `file`) | `201`, `400`, `413`, `415` |
-| `GET` | `/files?limit=&cursor=` | List files, one page at a time (cursor pagination) | `200`, `400` |
-| `GET` | `/files/{key}` | Download (streamed) | `200`, `400`, `404` |
-| `GET` | `/files/{key}/url` | Presigned URL to download straight from S3 | `200`, `404` |
-| `DELETE` | `/files/{key}` | Delete a file | `204`, `404` |
+| `GET` | `/files?limit=&cursor=` | List files, newest first, one page at a time | `200`, `400` |
+| `GET` | `/files/{id}` | Download (streamed, with the original name in `Content-Disposition`) | `200`, `400`, `404` |
+| `GET` | `/files/{id}/url` | Presigned URL to download straight from S3 | `200`, `404` |
+| `DELETE` | `/files/{id}` | Delete a file (soft delete) | `204`, `404` |
 | `GET` | `/healthz` | Liveness probe | `200` |
 
 ### Pagination
 
-`GET /files` uses **cursor pagination**: pass a page's `nextCursor` as `cursor` to get the next page (`null` means the last page). `limit` defaults to 50, up to 1000.
+`GET /files` lists ready files **newest first** with **keyset pagination**: pass a page's `nextCursor` as `cursor` to get the next page (`null` means the last page). `limit` defaults to 50, up to 1000.
 
 ```bash
 curl "localhost:8080/files?limit=2"
@@ -46,7 +46,31 @@ curl "localhost:8080/files?limit=2&cursor=YWJjMTIz..."
 # {"files":[...],"nextCursor":null}
 ```
 
-Why cursors instead of offsets: S3 lists keys *after* a given key (`StartAfter`), so each page costs the same however deep the client goes, while an offset would mean listing and discarding everything before it. Cursors also keep pages stable when files are added or removed in between (offsets would skip or repeat items). The trade-off: no "jump to page 37" or total count, which a file API does not need. Keys are random, so the order is by key, not by date.
+Why a keyset instead of offsets: the cursor holds the `(created_at, id)` of the page's last file, and the next page is `WHERE (created_at, id) < cursor ORDER BY created_at DESC, id DESC`, which walks an index on exactly those columns. Every page costs the same however deep the client goes, while `OFFSET 50000` reads and discards 50,000 rows. Pages also stay stable when files are added or removed in between (offsets would skip or repeat items). The `id` breaks ties between files created in the same microsecond. The trade-off: no "jump to page 37" or total count, which a file API does not need.
+
+### Metadata in Postgres
+
+Every file has a row in the `files` table (the source of truth for which files exist) and an object in the storage (the bytes). Clients only see the public `id`; the storage key and the multipart upload ID stay internal.
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: row written
+    pending --> uploading: multipart upload opened
+    pending --> ready: simple upload stored
+    uploading --> ready: parts assembled and verified
+    pending --> failed
+    uploading --> failed: aborted, too large or wrong content
+    ready --> deleted: soft delete
+```
+
+- **Dual write, row first.** An upload writes a `pending` row, then the object, then moves the row to `ready`. If anything fails in between, what is left is a row that is not `ready` (invisible to clients), never an object the database does not know about. Only `ready` files are listed, downloaded or deleted.
+- **Transitions are compare-and-set.** `UPDATE … WHERE id = $1 AND status = $from`: two concurrent requests (a `complete` racing an `abort`, two deletes) cannot both move a file. The allowed moves live in the domain ([`ValidateTransition`](internal/domain/record.go)) and the schema backs them with `CHECK` constraints.
+- **Idempotent completion.** A retried `complete` returns the ready file; if the API crashed after the storage assembled the object but before the row moved to `ready`, the retry finds the object, verifies it and finishes the row.
+- **Soft delete.** `DELETE` moves the row to `deleted` (the file is gone for clients at once) and then removes the object. If removing the object fails, the delete still succeeds and the failure is logged.
+- **Original name.** The client file name is stored as `name`, sanitized (base name only, no control characters or quotes, at most 255 bytes), and returned in `Content-Disposition`. It is only displayed: the key is still built from the server ID and the detected type.
+- **Migrations** are embedded SQL files applied on startup inside one transaction under an advisory lock, so several instances can start at once.
+
+Rows left in `pending` or `uploading` by a crash, and objects of `deleted` rows that could not be removed, are not cleaned up yet: a reconciler (`SELECT … FOR UPDATE SKIP LOCKED`) is the next step.
 
 ### Rate limiting
 
@@ -56,8 +80,8 @@ The routes that create work (uploads, multipart starts, presigned URLs) are limi
 |---|---|
 | `POST /files` | 30 |
 | `POST /uploads` | 10 |
-| `POST /uploads/{key}/parts/urls` | 60 |
-| `GET /files/{key}/url` | 120 |
+| `POST /uploads/{id}/parts/urls` | 60 |
+| `GET /files/{id}/url` | 120 |
 
 How it works:
 
@@ -74,25 +98,26 @@ For files above the simple upload limit, the client splits the file into parts (
 
 | Method | Route | Description | Responses |
 |---|---|---|---|
-| `POST` | `/uploads` | Start an upload, declaring the content type | `201`, `400`, `415` |
-| `POST` | `/uploads/{key}/parts/urls` | Presigned `PUT` URLs for the given part numbers | `200`, `400`, `404` |
-| `GET` | `/uploads/{key}/parts?uploadId=` | Parts already received (resume support) | `200`, `400`, `404` |
-| `POST` | `/uploads/{key}/complete` | Validate and assemble the file | `201`, `400`, `404`, `409`, `413`, `415` |
-| `DELETE` | `/uploads/{key}?uploadId=` | Abort and discard the parts | `204`, `400`, `404` |
+| `POST` | `/uploads` | Start an upload, declaring the content type (and optionally size and name) | `201`, `400`, `413`, `415` |
+| `POST` | `/uploads/{id}/parts/urls` | Presigned `PUT` URLs for the given part numbers | `200`, `400`, `404` |
+| `GET` | `/uploads/{id}/parts` | Parts already received (resume support) | `200`, `400`, `404` |
+| `POST` | `/uploads/{id}/complete` | Validate and assemble the file | `201`, `400`, `404`, `409`, `413`, `415` |
+| `DELETE` | `/uploads/{id}` | Abort and discard the parts | `204`, `400`, `404` |
 
 ```bash
-curl -X POST localhost:8080/uploads -H 'Content-Type: application/json' -d '{"contentType":"application/pdf"}'
-# {"key":"3ec5...692b.pdf","uploadId":"...","minPartSize":5242880,"maxPartNumber":10000,"maxSize":5368709120}
+curl -X POST localhost:8080/uploads -H 'Content-Type: application/json' \
+  -d '{"contentType":"application/pdf","name":"report.pdf"}'
+# {"id":"3ec5...692b","minPartSize":5242880,"maxPartNumber":10000,"maxSize":5368709120,...}
 
-curl -X POST localhost:8080/uploads/3ec5...692b.pdf/parts/urls -H 'Content-Type: application/json' \
-  -d '{"uploadId":"...","partNumbers":[1,2,3]}'
+curl -X POST localhost:8080/uploads/3ec5...692b/parts/urls -H 'Content-Type: application/json' \
+  -d '{"partNumbers":[1,2,3]}'
 # {"parts":[{"partNumber":1,"url":"http://localhost:9000/..."}, ...],"expiresIn":900}
 
 curl -T part_1 "<url of part 1>"   # repeat for each part, in any order or in parallel
 
-curl -X POST localhost:8080/uploads/3ec5...692b.pdf/complete -H 'Content-Type: application/json' \
-  -d '{"uploadId":"...","totalParts":3}'
-# 201 → the file is now available under /files/{key}
+curl -X POST localhost:8080/uploads/3ec5...692b/complete -H 'Content-Type: application/json' \
+  -d '{"totalParts":3}'
+# 201 → the file is now available under /files/3ec5...692b (same id)
 ```
 
 #### Uploading a large file with the CLI
@@ -103,7 +128,8 @@ curl -X POST localhost:8080/uploads/3ec5...692b.pdf/complete -H 'Content-Type: a
 go run ./cmd/uploader -api http://localhost:8080 ./video.pdf
 # uploading video.pdf (200.0 MiB)
 # [########################] 100%  41/41 parts  262.9 MiB/s
-# uploaded b132ace2....pdf (application/pdf, 209715209 bytes, 41 parts sent)
+# uploaded video.pdf as b132ace2... (application/pdf, 209715209 bytes, 41 parts sent)
+# http://localhost:8080/files/b132ace2...
 ```
 
 ```mermaid
@@ -111,16 +137,16 @@ sequenceDiagram
     participant CLI as uploader
     participant API
     participant S3 as Storage (S3)
-    CLI->>API: POST /uploads {contentType, size}
-    API-->>CLI: key, uploadId, partSize, partCount
+    CLI->>API: POST /uploads {contentType, size, name}
+    API-->>CLI: id, partSize, partCount
     loop batches of parts
-        CLI->>API: POST /uploads/{key}/parts/urls
+        CLI->>API: POST /uploads/{id}/parts/urls
         API-->>CLI: presigned URLs
         par N parts in parallel
             CLI->>S3: PUT part (presigned, no credentials)
         end
     end
-    CLI->>API: POST /uploads/{key}/complete
+    CLI->>API: POST /uploads/{id}/complete
     API->>S3: list parts, complete, sniff content
     API-->>CLI: 201 file
 ```
@@ -139,14 +165,14 @@ What `complete` guarantees:
 - **No silent gaps:** parts must be exactly `1..totalParts`. Checking only the count is a classic bug: S3 accepts non-contiguous part numbers, so parts 1, 2 and 4 with `totalParts: 3` would assemble a file missing part 3. The upload is kept (`409`) so the client can send the missing part.
 - **Size limit:** the parts never pass through the API, so the total is checked from the storage's part list; above `MULTIPART_MAX_MB` the upload is aborted (`413`).
 - **Content check:** the content type is declared on start (S3 fixes it at creation); after assembly the first bytes are sniffed and a mismatching file is deleted (`415`).
-- **Idempotent:** retrying after a lost response returns the stored file instead of failing with "upload not found".
+- **Idempotent:** retrying after a lost response returns the stored file instead of failing with "upload not found" (see [Metadata in Postgres](#metadata-in-postgres)).
 - **No orphaned parts:** a bucket lifecycle rule discards uploads left unfinished for `MULTIPART_ABORT_AFTER_DAYS`. Without it, parts of abandoned uploads stay billed forever while invisible in object listings.
 
 ```bash
 curl -F "file=@photo.png" localhost:8080/files
-# {"key":"3ec50658d24d9953662f78b15af7482c.png","size":48213,"contentType":"image/png",...}
+# {"id":"3ec50658d24d9953662f78b15af7482c","name":"photo.png","size":48213,"contentType":"image/png","createdAt":"..."}
 
-curl localhost:8080/files/3ec50658d24d9953662f78b15af7482c.png/url
+curl localhost:8080/files/3ec50658d24d9953662f78b15af7482c/url
 # {"url":"http://localhost:9000/uploads/3ec5...png?X-Amz-Signature=...","expiresIn":900}
 ```
 
@@ -154,7 +180,7 @@ Storage web console: http://localhost:9001 (user/password `rustfsadmin`).
 
 ### Postman
 
-The [`postman/`](postman) folder holds a ready-to-import collection and a local environment. Each request has test scripts, and the upload request stores the generated key for the next ones, so the **Collection Runner** runs the whole flow (upload → list → download → presigned URL → rejected uploads → delete) as an end-to-end check.
+The [`postman/`](postman) folder holds a ready-to-import collection and a local environment. Each request has test scripts, and the upload request stores the generated id for the next ones, so the **Collection Runner** runs the whole flow (upload → list → download → presigned URL → rejected uploads → delete) as an end-to-end check.
 
 1. Import both files in `postman/` (**Import** → drag the files).
 2. Set **Settings → General → Working directory** to the repository root, so uploads find the files in `testdata/`.
@@ -174,7 +200,8 @@ Where to look for each concept in the code. A cross-project index lives on my [G
 | Keyset pagination | `(created_at, id) < cursor` on a matching index: constant cost per page ([`pgmeta.List`](internal/adapter/metadata/pgmeta/pgmeta.go)) |
 | Idempotency | retry-safe multipart completion ([`alreadyCompleted`](internal/usecase/multipart.go)) |
 | Data integrity | parts must be exactly `1..N` ([`ValidateCompleteParts`](internal/domain/multipart.go)); content checked after assembly ([`verifyContent`](internal/usecase/multipart.go)) |
-| Input security | content type sniffed from bytes ([`detectContentType`](internal/usecase/files.go)); server-generated keys ([`NewKey`](internal/domain/file.go)); `MaxBytesReader` and strict JSON |
+| Input security | content type sniffed from bytes ([`detectContentType`](internal/usecase/files.go)); server-generated keys ([`NewKey`](internal/domain/file.go)); client file names sanitized for display only ([`SanitizeName`](internal/domain/record.go)); `MaxBytesReader` and strict JSON |
+| Dual write | row first, then the object, then `ready`: no object without a row ([`Files.Upload`](internal/usecase/files.go), [`Multipart.Complete`](internal/usecase/multipart.go)) |
 | Hexagonal architecture | ports owned by the use cases ([`ports.go`](internal/usecase/ports.go)); adapter chosen in the [composition root](cmd/api/main.go) |
 | Contract testing | one suite for fake and real storage ([`storagetest`](internal/storagetest)) and metadata ([`metadatatest`](internal/metadatatest)); responses validated against OpenAPI ([`contract_test.go`](internal/adapter/httpapi/contract_test.go)) |
 | Error translation | storage errors mapped to domain errors ([`mapErr`](internal/adapter/storage/s3store/s3.go)); domain errors to HTTP status ([`statusFor`](internal/adapter/httpapi/handler.go)) |
@@ -189,20 +216,25 @@ flowchart LR
         http[httpapi<br/>handlers + middleware]
         s3[s3store<br/>AWS SDK v2]
         mem[memory<br/>verified fake]
+        pg[pgmeta<br/>pgx + migrations]
+        memmeta[memmeta<br/>verified fake]
         id[idgen]
     end
 
     subgraph core [core]
-        uc[usecase<br/>Files + ports]
-        dom[domain<br/>File, UploadPolicy, errors]
+        uc[usecase<br/>Files, Multipart + ports]
+        dom[domain<br/>FileRecord, status lifecycle, UploadPolicy]
     end
 
     http --> uc
     uc --> dom
     s3 -. implements FileStorage .-> uc
     mem -. implements FileStorage .-> uc
+    pg -. implements FileRepository .-> uc
+    memmeta -. implements FileRepository .-> uc
     id -. implements IDGenerator .-> uc
     s3 --> storage[(S3 / RustFS)]
+    pg --> db[(Postgres)]
 ```
 
 ```
@@ -236,7 +268,7 @@ Built inside-out, always in red → green → refactor cycles:
 | Layer | Test type | Infrastructure |
 |---|---|---|
 | `domain` | unit, table-driven | none |
-| `usecase` | unit with in-memory storage and fixed IDs | none |
+| `usecase` | unit with in-memory storage and metadata, fixed IDs, injected failures (storage down, database down, crash before `ready`) | none |
 | `httpapi` | `httptest`, every response validated against `openapi.yaml` | none |
 | `memory` + `s3store` | shared **contract suite** | real S3 via [testcontainers-go](https://golang.testcontainers.org/) |
 | `memmeta` + `pgmeta` | shared **contract suite** + migrations | real Postgres via testcontainers |
@@ -250,12 +282,13 @@ make test-integration  # + contract suites against real S3, Redis and Postgres i
 make up && make smoke  # e2e against the compose stack
 ```
 
-Coverage: domain 100%, config 100%, httpapi 96%, usecase 90%, s3store 86%.
+Coverage: domain 100%, memmeta 100%, httpapi 98%, config 97%, s3store 86%, pgmeta 83%, usecase 82%.
 
 ## Security decisions
 
 - **Content type is detected from the bytes** (magic numbers), never from the extension or the client's `Content-Type`: HTML renamed to `.png` is rejected with `415`.
-- **Keys are generated server-side** (random ID + extension of the detected content type): the extension always matches the content, and since the client file name is ignored there is no path traversal, no collisions and no guessable keys.
+- **Keys are generated server-side** (random ID + extension of the detected content type): the extension always matches the content, and since the client file name never reaches the key there is no path traversal, no collisions and no guessable keys. The name is kept only for display, sanitized, and sent back through `mime.FormatMediaType` (RFC 2231 for non-ASCII names), so it cannot inject headers.
+- **IDs are validated before any query** (32 lowercase hex characters) and cursors decode only to a valid time and ID.
 - **Size limit enforced before reading the body** (`http.MaxBytesReader`), so huge uploads are never buffered.
 - Downloads send `X-Content-Type-Options: nosniff`; `500` errors never leak internal details.
 - Final image is **distroless and non-root**, with no shell.
@@ -265,6 +298,8 @@ Coverage: domain 100%, config 100%, httpapi 96%, usecase 90%, s3store 86%.
 | Variable | Default | Description |
 |---|---|---|
 | `STORAGE_DRIVER` | `s3` | `s3` (AWS or any S3-compatible server) or `memory` (no external storage) |
+| `METADATA_DRIVER` | `postgres` (`memory` with memory storage) | where file records live: `postgres` or `memory` |
+| `DATABASE_URL` | — (required for `postgres`) | e.g. `postgres://api:api@postgres:5432/files?sslmode=disable`; migrations run on startup |
 | `S3_BUCKET` | — (required for `s3`) | bucket (created on startup if missing) |
 | `S3_REGION` | `us-east-1` | |
 | `S3_ENDPOINT` | empty (AWS) | S3-compatible endpoint |
@@ -287,7 +322,7 @@ Coverage: domain 100%, config 100%, httpapi 96%, usecase 90%, s3store 86%.
 ### Running against AWS
 
 ```bash
-S3_BUCKET=my-bucket S3_REGION=sa-east-1 go run ./cmd/api
+S3_BUCKET=my-bucket S3_REGION=sa-east-1 DATABASE_URL=postgres://... go run ./cmd/api
 ```
 
 Without `S3_ENDPOINT` and static keys, the SDK uses the default credentials (`~/.aws`, `AWS_*` env vars, or an IAM role on ECS/EC2).
