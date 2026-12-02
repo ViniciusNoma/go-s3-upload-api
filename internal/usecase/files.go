@@ -77,8 +77,42 @@ func (f *Files) Download(ctx context.Context, key string) (io.ReadCloser, domain
 	return f.storage.Get(ctx, key)
 }
 
-func (f *Files) List(ctx context.Context) ([]domain.File, error) {
-	return f.storage.List(ctx, "")
+// ListInput asks for one page of files. An empty Cursor means the first page;
+// Limit 0 means domain.DefaultPageSize.
+type ListInput struct {
+	Cursor string
+	Limit  int
+}
+
+// FilesPage is one page of files. NextCursor is empty on the last page.
+type FilesPage struct {
+	Files      []domain.File
+	NextCursor string
+}
+
+// List returns one page of files using cursor pagination: each page starts
+// right after the last key of the previous one, so pages never skip or repeat
+// items when files are added or removed between requests, and every page
+// costs the same no matter how deep the client goes.
+func (f *Files) List(ctx context.Context, in ListInput) (FilesPage, error) {
+	limit, err := domain.PageSize(in.Limit)
+	if err != nil {
+		return FilesPage{}, err
+	}
+	after, err := domain.DecodeCursor(in.Cursor)
+	if err != nil {
+		return FilesPage{}, err
+	}
+
+	page, err := f.storage.List(ctx, ListOptions{After: after, Limit: limit})
+	if err != nil {
+		return FilesPage{}, err
+	}
+	out := FilesPage{Files: page.Files}
+	if page.More && len(page.Files) > 0 {
+		out.NextCursor = domain.EncodeCursor(page.Files[len(page.Files)-1].Key)
+	}
+	return out, nil
 }
 
 func (f *Files) Delete(ctx context.Context, key string) error {

@@ -98,19 +98,54 @@ paths:
       tags: [files]
       summary: List files
       operationId: listFiles
+      description: |
+        Cursor pagination, sorted by key. Pass the `nextCursor` of a page as `cursor`
+        to get the next one; `nextCursor` is `null` on the last page.
+
+        Cursors (not offsets) keep every page equally cheap, because the storage starts
+        right after the previous page's last key, and pages never skip or repeat items
+        when files are added or removed in between. Treat the cursor as opaque.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Page size.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 50
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor returned as `nextCursor` by the previous page.
+          schema:
+            type: string
       responses:
         "200":
-          description: All stored files, sorted by key.
+          description: One page of files, sorted by key.
           content:
             application/json:
               schema:
                 type: object
-                required: [files]
+                required: [files, nextCursor]
                 properties:
                   files:
                     type: array
                     items:
                       $ref: "#/components/schemas/File"
+                  nextCursor:
+                    type: string
+                    nullable: true
+                    description: Cursor for the next page; `null` on the last page.
+        "400":
+          description: Invalid `limit` or `cursor`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "invalid page size: must be between 1 and 1000"
         "500":
           $ref: "#/components/responses/InternalError"
 
