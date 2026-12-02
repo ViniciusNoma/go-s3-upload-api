@@ -14,6 +14,8 @@ Dependency rule: `adapter → usecase → domain`. The core never imports HTTP, 
 | `internal/adapter/httpapi/` | Inbound HTTP: routes in `NewRouter`, domain error → status in `statusFor`. |
 | `internal/adapter/storage/s3store/` | Outbound S3 (AWS SDK v2). |
 | `internal/adapter/storage/memory/` | In-memory `FileStorage`, used as the test fake. |
+| `internal/ratelimit/` | Rate limit policy, sliding window math (`Evaluate`) and the `Limiter` port; contract suite in `ratelimittest`. |
+| `internal/adapter/ratelimit/` | `memlimit` (per instance) and `redislimit` (atomic Lua script, Redis time). The HTTP middleware fails open on limiter errors. |
 | `internal/storagetest/` | Contract suites every storage must pass, memory and S3: `Run` (FileStorage) and `RunMultipart` (MultipartStorage, parts sent via real presigned PUTs on S3). |
 | `api/` | `openapi.yaml` (the API contract) + `docs.html`, embedded with `go:embed`. |
 | `cmd/api/main.go` | Composition root: the only place that wires layers together. `newStorage` picks the adapter from `STORAGE_DRIVER` (`s3` or `memory`). |

@@ -48,6 +48,26 @@ curl "localhost:8080/files?limit=2&cursor=YWJjMTIz..."
 
 Why cursors instead of offsets: S3 lists keys *after* a given key (`StartAfter`), so each page costs the same however deep the client goes, while an offset would mean listing and discarding everything before it. Cursors also keep pages stable when files are added or removed in between (offsets would skip or repeat items). The trade-off: no "jump to page 37" or total count, which a file API does not need. Keys are random, so the order is by key, not by date.
 
+### Rate limiting
+
+The routes that create work (uploads, multipart starts, presigned URLs) are limited **per client IP**. Over the limit, the API answers `429 Too Many Requests` with `Retry-After`; limited routes always send `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`.
+
+| Route | Default limit (per `RATE_LIMIT_WINDOW`, default 1 min) |
+|---|---|
+| `POST /files` | 30 |
+| `POST /uploads` | 10 |
+| `POST /uploads/{key}/parts/urls` | 60 |
+| `GET /files/{key}/url` | 120 |
+
+How it works:
+
+- **Sliding window counter.** Each client keeps two counters (previous and current fixed window), and the last window is estimated as `prev × (window − elapsed) / window + curr`. Unlike a fixed window, it does not let a double burst through at the boundary; unlike a request log, it uses constant memory per client. The math lives in [`ratelimit.Evaluate`](internal/ratelimit/ratelimit.go), tested against hand-worked cases.
+- **Atomic in Redis.** Read, decide and increment run as one [Lua script](internal/adapter/ratelimit/redislimit/sliding_window.lua), so any number of API instances can never let more than the limit through. Time comes from Redis (`TIME`), so clock skew between instances does not affect counting. The contract suite fires 50 concurrent requests at a limit of 10 and expects exactly 10 to pass, on both the in-memory and the Redis limiter.
+- **Fails open.** If Redis is down, requests go through and the failure is logged; the client times out after 100 ms instead of slowing every request. For this API availability matters more than enforcing the limit for a while (a payments API could choose fail-closed).
+- **Client identity from the connection.** `X-Forwarded-For` is ignored on purpose: without a trusted proxy in front, anyone could set it and get a fresh quota on every request.
+
+**Redis or Valkey?** Compose uses the official `redis` image. [Valkey](https://valkey.io), the Linux Foundation fork created after Redis changed its license in 2024, speaks the same protocol: point `REDIS_URL` at it and nothing else changes.
+
 ### Multipart uploads (large files)
 
 For files above the simple upload limit, the client splits the file into parts (at least 5 MiB each, except the last) and **sends every part straight to the storage** through presigned URLs. The API only coordinates and validates, so large files never go through it.
@@ -208,6 +228,10 @@ Coverage: domain 100%, config 100%, httpapi 96%, usecase 90%, s3store 86%.
 | `PRESIGN_TTL` | `15m` | lifetime of presigned download and part upload URLs |
 | `MULTIPART_MAX_MB` | `5120` | maximum size of a file assembled from parts |
 | `MULTIPART_ABORT_AFTER_DAYS` | `1` | lifecycle rule: discard multipart uploads left unfinished |
+| `RATE_LIMIT_DRIVER` | `memory` | `redis` (shared by every instance), `memory` (per instance) or `off` |
+| `REDIS_URL` | — (required for `redis`) | e.g. `redis://redis:6379` |
+| `RATE_LIMIT_WINDOW` | `1m` | window for every route policy (compose uses `10s` so e2e checks recover quickly) |
+| `RATE_LIMIT_UPLOAD` / `_START_MULTIPART` / `_PART_URLS` / `_DOWNLOAD_URL` | `30` / `10` / `60` / `120` | requests per window on each limited route |
 | `PORT` | `8080` | |
 
 **Why `S3_PUBLIC_ENDPOINT`?** A presigned URL's signature includes the host. Inside compose the API talks to `http://storage:9000`, but the URL is opened by a browser at `http://localhost:9000`. That's why the presigner uses a separate client pointed at the public endpoint.
@@ -222,4 +246,4 @@ Without `S3_ENDPOINT` and static keys, the SDK uses the default credentials (`~/
 
 ## Stack
 
-Go 1.27 (stdlib `net/http` with native routing and `log/slog`), AWS SDK for Go v2, OpenAPI 3 + kin-openapi + Scalar, testcontainers-go, multi-stage Docker + distroless, GitHub Actions.
+Go 1.27 (stdlib `net/http` with native routing and `log/slog`), AWS SDK for Go v2, Redis (go-redis, Lua), OpenAPI 3 + kin-openapi + Scalar, testcontainers-go, multi-stage Docker + distroless, GitHub Actions.
