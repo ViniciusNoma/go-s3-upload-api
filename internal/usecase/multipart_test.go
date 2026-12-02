@@ -34,7 +34,7 @@ func newMultipart(t *testing.T, maxBytes int64) (*usecase.Multipart, *memory.Sto
 
 func start(t *testing.T, svc *usecase.Multipart, contentType string) usecase.StartedUpload {
 	t.Helper()
-	up, err := svc.Start(context.Background(), contentType)
+	up, err := svc.Start(context.Background(), usecase.StartInput{ContentType: contentType})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestMultipartStart(t *testing.T) {
 
 func TestMultipartStart_RejectsDisallowedType(t *testing.T) {
 	svc, _ := newMultipart(t, 100*mib)
-	if _, err := svc.Start(context.Background(), "text/html"); !errors.Is(err, domain.ErrContentTypeNotAllowed) {
+	if _, err := svc.Start(context.Background(), usecase.StartInput{ContentType: "text/html"}); !errors.Is(err, domain.ErrContentTypeNotAllowed) {
 		t.Fatalf("err = %v, want ErrContentTypeNotAllowed", err)
 	}
 }
@@ -269,5 +269,59 @@ func TestMultipartOperations_ValidateInput(t *testing.T) {
 	}
 	if err := svc.Abort(ctx, "..", "id"); !errors.Is(err, domain.ErrInvalidKey) {
 		t.Errorf("Abort: %v", err)
+	}
+}
+
+// countingStorage records how many multipart uploads were opened.
+type countingStorage struct {
+	*memory.Storage
+	created int
+}
+
+func (c *countingStorage) CreateMultipart(ctx context.Context, key, contentType string) (string, error) {
+	c.created++
+	return c.Storage.CreateMultipart(ctx, key, contentType)
+}
+
+func TestMultipartStart_WithSizeReturnsPartPlan(t *testing.T) {
+	svc, _ := newMultipart(t, 100*mib)
+
+	up, err := svc.Start(context.Background(), usecase.StartInput{ContentType: "application/pdf", Size: 12 * mib})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if up.PartSize != domain.MinPartSize || up.PartCount != 3 {
+		t.Fatalf("plan = size %d count %d, want %d and 3", up.PartSize, up.PartCount, domain.MinPartSize)
+	}
+}
+
+func TestMultipartStart_WithoutSizeStillWorks(t *testing.T) {
+	svc, _ := newMultipart(t, 100*mib)
+
+	up, err := svc.Start(context.Background(), usecase.StartInput{ContentType: "application/pdf"})
+	if err != nil || up.PartSize != domain.MinPartSize || up.PartCount != 0 {
+		t.Fatalf("Start = %+v, %v; want min part size and unknown count", up, err)
+	}
+}
+
+func TestMultipartStart_TooLargeIsRejectedBeforeOpeningTheUpload(t *testing.T) {
+	store := &countingStorage{Storage: memory.New()}
+	svc := usecase.NewMultipart(store, store, fixedID("abc123"), usecase.MultipartOptions{
+		Policy: domain.UploadPolicy{MaxBytes: 10 * mib, AllowedContentTypes: []string{"application/pdf"}},
+	})
+
+	_, err := svc.Start(context.Background(), usecase.StartInput{ContentType: "application/pdf", Size: 10*mib + 1})
+	if !errors.Is(err, domain.ErrFileTooLarge) {
+		t.Fatalf("err = %v, want ErrFileTooLarge", err)
+	}
+	if store.created != 0 {
+		t.Fatalf("%d multipart upload(s) opened, want none", store.created)
+	}
+}
+
+func TestMultipartStart_NegativeSizeIsInvalid(t *testing.T) {
+	svc, _ := newMultipart(t, 100*mib)
+	if _, err := svc.Start(context.Background(), usecase.StartInput{ContentType: "application/pdf", Size: -1}); !errors.Is(err, domain.ErrInvalidSize) {
+		t.Fatalf("err = %v, want ErrInvalidSize", err)
 	}
 }

@@ -140,6 +140,24 @@ expect_status 204 "abort upload" -X DELETE "$API/uploads/$AKEY?uploadId=$AUPID"
 expect_status 404 "aborted upload is gone" "$API/uploads/$AKEY/parts?uploadId=$AUPID"
 
 
+# --- Uploader CLI: splits a file and sends the parts in parallel, straight to the storage ---
+echo "Uploader CLI"
+if command -v go >/dev/null; then
+  ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+  (cd "$ROOT" && go build -o "$TMP/uploader" ./cmd/uploader) || fail "could not build the uploader"
+  { printf '%%PDF-1.4\n'; head -c $((30 * 1024 * 1024)) /dev/urandom; } > "$TMP/cli.pdf"
+  "$TMP/uploader" -api "$API" -quiet -parallel 4 "$TMP/cli.pdf" > "$TMP/cli.out" 2> "$TMP/cli.err" \
+    && pass "uploaded a 30 MiB file in parts with the CLI" || fail "uploader failed: $(cat "$TMP/cli.err")"
+  CLIKEY=$(head -1 "$TMP/cli.out" | awk '{print $2}')
+  curl -s -o "$TMP/cli-downloaded.pdf" "$API/files/$CLIKEY"
+  cmp -s "$TMP/cli.pdf" "$TMP/cli-downloaded.pdf" && pass "CLI upload is byte-identical to the original" || fail "CLI upload differs"
+  [[ ! -f "$TMP/cli.pdf.upload.json" ]] && pass "state file removed after success" || fail "state file left behind"
+  expect_status 204 "delete CLI upload" -X DELETE "$API/files/$CLIKEY" >/dev/null
+else
+  echo "  (skipped: Go is not installed)"
+fi
+
+
 # --- Rate limiting (last: it exhausts the POST /uploads quota on purpose) ---
 echo "Rate limiting"
 WINDOW_SECONDS="${RATE_LIMIT_WINDOW_SECONDS:-10}" # must match the stack's RATE_LIMIT_WINDOW

@@ -32,12 +32,21 @@ func NewMultipart(files FileStorage, parts MultipartStorage, ids IDGenerator, op
 	return &Multipart{files: files, parts: parts, ids: ids, opts: opts}
 }
 
+// StartInput opens a multipart upload. Size is optional (0 = unknown); when
+// given, oversized files are rejected up front and a part plan is returned.
+type StartInput struct {
+	ContentType string
+	Size        int64
+}
+
 type StartedUpload struct {
 	Key           string
 	UploadID      string
 	MinPartSize   int64
 	MaxPartNumber int
 	MaxSize       int64
+	PartSize      int64 // recommended part size
+	PartCount     int   // parts at PartSize; 0 when the size is unknown
 }
 
 type PartURL struct {
@@ -53,11 +62,16 @@ type PartURLs struct {
 // Start opens a multipart upload. The content type must be declared now
 // because S3 fixes it when the upload is created; Complete later checks
 // that the bytes actually match it.
-func (m *Multipart) Start(ctx context.Context, contentType string) (StartedUpload, error) {
-	if !m.opts.Policy.AllowsContentType(contentType) {
+func (m *Multipart) Start(ctx context.Context, in StartInput) (StartedUpload, error) {
+	if !m.opts.Policy.AllowsContentType(in.ContentType) {
 		return StartedUpload{}, domain.ErrContentTypeNotAllowed
 	}
-	contentType = domain.NormalizeContentType(contentType)
+	// Checked before opening anything: no multipart upload is left behind.
+	plan, err := domain.PlanParts(in.Size, m.opts.Policy.MaxBytes)
+	if err != nil {
+		return StartedUpload{}, err
+	}
+	contentType := domain.NormalizeContentType(in.ContentType)
 	key := domain.NewKey(m.ids.NewID(), contentType)
 
 	uploadID, err := m.parts.CreateMultipart(ctx, key, contentType)
@@ -70,6 +84,8 @@ func (m *Multipart) Start(ctx context.Context, contentType string) (StartedUploa
 		MinPartSize:   domain.MinPartSize,
 		MaxPartNumber: domain.MaxPartNumber,
 		MaxSize:       m.opts.Policy.MaxBytes,
+		PartSize:      plan.PartSize,
+		PartCount:     plan.PartCount,
 	}, nil
 }
 

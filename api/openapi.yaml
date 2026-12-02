@@ -256,6 +256,12 @@ paths:
                 contentType:
                   type: string
                   example: application/pdf
+                size:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  description: Optional file size in bytes. When given, oversized files are rejected before any byte is sent, and the response includes a part plan.
+                  example: 3221225472
       responses:
         "201":
           description: Upload started. Keep `key` and `uploadId` for the next calls.
@@ -265,6 +271,12 @@ paths:
                 $ref: "#/components/schemas/StartedUpload"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "413":
+          description: The declared size exceeds `maxSize`. Nothing was opened.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "415":
           description: The declared content type is not allowed.
           content:
@@ -496,6 +508,15 @@ components:
           type: integer
           format: int64
           description: Maximum size in bytes of the assembled file.
+        partSize:
+          type: integer
+          format: int64
+          description: Recommended part size in bytes (whole MiB, at least `minPartSize`) so the file fits in `maxPartNumber` parts. The last part may be smaller.
+          example: 5242880
+        partCount:
+          type: integer
+          description: Number of parts at `partSize` for the declared size; 0 when no size was given.
+          example: 615
 
     Part:
       type: object

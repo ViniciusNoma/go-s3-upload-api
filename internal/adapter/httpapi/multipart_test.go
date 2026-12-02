@@ -18,6 +18,8 @@ type startedUpload struct {
 	MinPartSize   int64  `json:"minPartSize"`
 	MaxPartNumber int    `json:"maxPartNumber"`
 	MaxSize       int64  `json:"maxSize"`
+	PartSize      int64  `json:"partSize"`
+	PartCount     int    `json:"partCount"`
 }
 
 func jsonReq(t *testing.T, method, path string, body any) *http.Request {
@@ -145,7 +147,7 @@ func TestMultipart_ErrorStatuses(t *testing.T) {
 			return jsonReq(t, http.MethodPost, "/uploads", "{not json")
 		}, http.StatusBadRequest},
 		{"start: unknown field", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
-			return jsonReq(t, http.MethodPost, "/uploads", `{"contentType":"text/plain","size":1}`)
+			return jsonReq(t, http.MethodPost, "/uploads", `{"contentType":"text/plain","sizeInBytes":1}`)
 		}, http.StatusBadRequest},
 		{"start: disallowed type", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
 			return jsonReq(t, http.MethodPost, "/uploads", map[string]string{"contentType": "text/html"})
@@ -208,6 +210,38 @@ func TestMultipart_ErrorStatuses(t *testing.T) {
 			}
 			if body := decode[map[string]string](t, rec); strings.TrimSpace(body["error"]) == "" {
 				t.Errorf("expected an error message, got %v", body)
+			}
+		})
+	}
+}
+
+func TestMultipart_StartWithSizeReturnsPartPlan(t *testing.T) {
+	h := newServer(t, memory.New())
+
+	rec := do(t, h, jsonReq(t, http.MethodPost, "/uploads", map[string]any{"contentType": "application/pdf", "size": 5<<20 + 1}))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d; body=%s", rec.Code, rec.Body)
+	}
+	up := decode[startedUpload](t, rec)
+	if up.PartSize != domain.MinPartSize || up.PartCount != 2 {
+		t.Fatalf("plan = %d bytes x %d, want %d x 2", up.PartSize, up.PartCount, domain.MinPartSize)
+	}
+}
+
+func TestMultipart_StartRejectsDeclaredSizeErrors(t *testing.T) {
+	tests := map[string]struct {
+		size int64
+		want int
+	}{
+		"above the multipart limit": {multipartMaxBytes + 1, http.StatusRequestEntityTooLarge},
+		"negative":                  {-1, http.StatusBadRequest},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			rec := do(t, newServer(t, memory.New()), jsonReq(t, http.MethodPost, "/uploads",
+				map[string]any{"contentType": "application/pdf", "size": tt.size}))
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.want, rec.Body)
 			}
 		})
 	}

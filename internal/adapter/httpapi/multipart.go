@@ -14,7 +14,7 @@ import (
 
 // UploadService is what the multipart handlers need from the use cases.
 type UploadService interface {
-	Start(ctx context.Context, contentType string) (usecase.StartedUpload, error)
+	Start(ctx context.Context, in usecase.StartInput) (usecase.StartedUpload, error)
 	PartURLs(ctx context.Context, key, uploadID string, numbers []int32) (usecase.PartURLs, error)
 	ListParts(ctx context.Context, key, uploadID string) ([]domain.Part, error)
 	Complete(ctx context.Context, key, uploadID string, totalParts int) (domain.File, error)
@@ -40,12 +40,13 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 func (h *handler) startUpload(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ContentType string `json:"contentType"`
+		Size        int64  `json:"size"` // optional
 	}
 	if err := decodeJSON(w, r, &in); err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	up, err := h.uploads.Start(r.Context(), in.ContentType)
+	up, err := h.uploads.Start(r.Context(), usecase.StartInput{ContentType: in.ContentType, Size: in.Size})
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -56,6 +57,8 @@ func (h *handler) startUpload(w http.ResponseWriter, r *http.Request) {
 		"minPartSize":   up.MinPartSize,
 		"maxPartNumber": up.MaxPartNumber,
 		"maxSize":       up.MaxSize,
+		"partSize":      up.PartSize,
+		"partCount":     up.PartCount,
 	})
 }
 
