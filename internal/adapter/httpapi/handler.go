@@ -181,7 +181,7 @@ func statusFor(err error) (int, string) {
 	case errors.Is(err, domain.ErrEmptyFile), errors.Is(err, domain.ErrInvalidKey),
 		errors.Is(err, domain.ErrInvalidUploadID), errors.Is(err, domain.ErrInvalidPartNumber),
 		errors.Is(err, errBadJSON), errors.Is(err, domain.ErrInvalidPageSize),
-		errors.Is(err, domain.ErrInvalidCursor):
+		errors.Is(err, domain.ErrInvalidCursor), errors.Is(err, domain.ErrInvalidSize):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, http.ErrMissingFile):
 		return http.StatusBadRequest, `multipart field "file" is required`
