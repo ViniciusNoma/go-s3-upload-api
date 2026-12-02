@@ -1,4 +1,4 @@
-.PHONY: test test-integration cover lint run run-memory up down logs smoke postman
+.PHONY: test test-integration cover lint run run-memory up down logs smoke postman upload
 
 test: ## unit tests (fast, no Docker)
 	go test ./... -race -count=1
@@ -35,3 +35,6 @@ smoke: ## e2e test against the running compose stack
 postman: ## run the Postman collection with Newman against the running compose stack
 	npx --yes newman@6 run postman/go-s3-upload-api.postman_collection.json \
 		-e postman/local.postman_environment.json --working-dir . --color on
+
+upload: ## upload a file in parts with the CLI: make upload FILE=path/to/file
+	go run ./cmd/uploader -api http://localhost:8080 $(FILE)

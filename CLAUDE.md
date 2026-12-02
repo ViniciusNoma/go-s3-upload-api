@@ -19,6 +19,7 @@ Dependency rule: `adapter → usecase → domain`. The core never imports HTTP, 
 | `internal/storagetest/` | Contract suites every storage must pass, memory and S3: `Run` (FileStorage) and `RunMultipart` (MultipartStorage, parts sent via real presigned PUTs on S3). |
 | `api/` | `openapi.yaml` (the API contract) + `docs.html`, embedded with `go:embed`. |
 | `cmd/api/main.go` | Composition root: the only place that wires layers together. `newStorage` picks the adapter from `STORAGE_DRIVER` (`s3` or `memory`). |
+| `cmd/uploader/` + `client/` | Multipart client: `client.Uploader` splits, sends in parallel, retries, resumes; the CLI adds flags, progress and `<file>.upload.json`. Tests use `internal/apitest` (real API + fake storage that injects part failures). |
 
 ## Commands
 

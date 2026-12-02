@@ -38,3 +38,6 @@ postman/*.local.json
 
 # --- Scratch ---
 /tmp/
+
+# Uploader CLI state files (resume information)
+*.upload.json

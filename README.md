@@ -95,6 +95,45 @@ curl -X POST localhost:8080/uploads/3ec5...692b.pdf/complete -H 'Content-Type: a
 # 201 → the file is now available under /files/{key}
 ```
 
+#### Uploading a large file with the CLI
+
+`cmd/uploader` is a ready-made client for the multipart flow:
+
+```bash
+go run ./cmd/uploader -api http://localhost:8080 ./video.pdf
+# uploading video.pdf (200.0 MiB)
+# [########################] 100%  41/41 parts  262.9 MiB/s
+# uploaded b132ace2....pdf (application/pdf, 209715209 bytes, 41 parts sent)
+```
+
+```mermaid
+sequenceDiagram
+    participant CLI as uploader
+    participant API
+    participant S3 as Storage (S3)
+    CLI->>API: POST /uploads {contentType, size}
+    API-->>CLI: key, uploadId, partSize, partCount
+    loop batches of parts
+        CLI->>API: POST /uploads/{key}/parts/urls
+        API-->>CLI: presigned URLs
+        par N parts in parallel
+            CLI->>S3: PUT part (presigned, no credentials)
+        end
+    end
+    CLI->>API: POST /uploads/{key}/complete
+    API->>S3: list parts, complete, sniff content
+    API-->>CLI: 201 file
+```
+
+- **Splits without loading the file:** each part is read by offset (`io.SectionReader`).
+- **Parallel:** a worker pool sends `-parallel` parts at a time (default 4).
+- **Retries per part:** transient failures back off exponentially with jitter; a `403` (presigned URL expired) gets a fresh URL; `429` waits `Retry-After`.
+- **URLs on demand:** presigned URLs are requested in batches as the upload advances, so the last ones do not expire first.
+- **Resumable:** the state is saved to `<file>.upload.json`. After Ctrl+C or a network failure, run the same command again: it asks the API which parts already arrived and sends only the rest. If the API refuses the upload (e.g. `413`), the CLI aborts it and removes the state.
+- **Fails early:** the declared `size` lets the API reject an oversized file before any byte is sent, and returns the part size (whole MiB, at least 5 MiB, at most 10,000 parts).
+
+The logic lives in the [`client`](client) package (usable from other Go programs); `cmd/uploader` only adds flags, progress and the state file. Tests run the real API over HTTP with a fake storage endpoint that injects failures per part: retries, expired URLs, rate limiting, cancellation and resuming are all covered, and the smoke test uploads a 30 MiB file through the CLI against the compose stack.
+
 What `complete` guarantees:
 
 - **No silent gaps:** parts must be exactly `1..totalParts`. Checking only the count is a classic bug: S3 accepts non-contiguous part numbers, so parts 1, 2 and 4 with `totalParts: 3` would assemble a file missing part 3. The upload is kept (`409`) so the client can send the missing part.
@@ -166,6 +205,8 @@ flowchart LR
 ```
 api/                  OpenAPI contract + docs page (embedded with go:embed)
 cmd/api/              composition root: loads config, wires everything, graceful shutdown
+cmd/uploader/         CLI client for multipart uploads (flags, progress, state file)
+client/               Go client for the API: Client (endpoints) and Uploader (split, parallel, retry, resume)
 internal/
   domain/             pure rules: size/type validation, key generation and validation
   usecase/            use cases + ports (FileStorage, IDGenerator)
