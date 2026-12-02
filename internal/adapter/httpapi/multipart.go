@@ -15,10 +15,10 @@ import (
 // UploadService is what the multipart handlers need from the use cases.
 type UploadService interface {
 	Start(ctx context.Context, in usecase.StartInput) (usecase.StartedUpload, error)
-	PartURLs(ctx context.Context, key, uploadID string, numbers []int32) (usecase.PartURLs, error)
-	ListParts(ctx context.Context, key, uploadID string) ([]domain.Part, error)
-	Complete(ctx context.Context, key, uploadID string, totalParts int) (domain.File, error)
-	Abort(ctx context.Context, key, uploadID string) error
+	PartURLs(ctx context.Context, id string, numbers []int32) (usecase.PartURLs, error)
+	ListParts(ctx context.Context, id string) ([]domain.Part, error)
+	Complete(ctx context.Context, id string, totalParts int) (domain.FileRecord, error)
+	Abort(ctx context.Context, id string) error
 }
 
 // maxJSONBody caps JSON request bodies (1000 part numbers fit easily).
@@ -41,19 +41,19 @@ func (h *handler) startUpload(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ContentType string `json:"contentType"`
 		Size        int64  `json:"size"` // optional
+		Name        string `json:"name"` // optional, display only
 	}
 	if err := decodeJSON(w, r, &in); err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	up, err := h.uploads.Start(r.Context(), usecase.StartInput{ContentType: in.ContentType, Size: in.Size})
+	up, err := h.uploads.Start(r.Context(), usecase.StartInput{ContentType: in.ContentType, Size: in.Size, Name: in.Name})
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"key":           up.Key,
-		"uploadId":      up.UploadID,
+		"id":            up.ID,
 		"minPartSize":   up.MinPartSize,
 		"maxPartNumber": up.MaxPartNumber,
 		"maxSize":       up.MaxSize,
@@ -64,14 +64,13 @@ func (h *handler) startUpload(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) partURLs(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		UploadID    string  `json:"uploadId"`
 		PartNumbers []int32 `json:"partNumbers"`
 	}
 	if err := decodeJSON(w, r, &in); err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	urls, err := h.uploads.PartURLs(r.Context(), r.PathValue("key"), in.UploadID, in.PartNumbers)
+	urls, err := h.uploads.PartURLs(r.Context(), r.PathValue("id"), in.PartNumbers)
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -87,7 +86,7 @@ func (h *handler) partURLs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) listParts(w http.ResponseWriter, r *http.Request) {
-	parts, err := h.uploads.ListParts(r.Context(), r.PathValue("key"), r.URL.Query().Get("uploadId"))
+	parts, err := h.uploads.ListParts(r.Context(), r.PathValue("id"))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -97,24 +96,23 @@ func (h *handler) listParts(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) completeUpload(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		UploadID   string `json:"uploadId"`
-		TotalParts int    `json:"totalParts"`
+		TotalParts int `json:"totalParts"`
 	}
 	if err := decodeJSON(w, r, &in); err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	file, err := h.uploads.Complete(r.Context(), r.PathValue("key"), in.UploadID, in.TotalParts)
+	rec, err := h.uploads.Complete(r.Context(), r.PathValue("id"), in.TotalParts)
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	w.Header().Set("Location", "/files/"+file.Key)
-	writeJSON(w, http.StatusCreated, file)
+	w.Header().Set("Location", "/files/"+rec.ID)
+	writeJSON(w, http.StatusCreated, viewOf(rec))
 }
 
 func (h *handler) abortUpload(w http.ResponseWriter, r *http.Request) {
-	if err := h.uploads.Abort(r.Context(), r.PathValue("key"), r.URL.Query().Get("uploadId")); err != nil {
+	if err := h.uploads.Abort(r.Context(), r.PathValue("id")); err != nil {
 		h.writeError(w, r, err)
 		return
 	}

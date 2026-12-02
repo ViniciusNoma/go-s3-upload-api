@@ -35,8 +35,7 @@ type Client struct {
 }
 
 type Started struct {
-	Key         string `json:"key"`
-	UploadID    string `json:"uploadId"`
+	ID          string `json:"id"`
 	MinPartSize int64  `json:"minPartSize"`
 	MaxSize     int64  `json:"maxSize"`
 	PartSize    int64  `json:"partSize"`
@@ -55,43 +54,48 @@ type Part struct {
 }
 
 type File struct {
-	Key         string `json:"key"`
-	Size        int64  `json:"size"`
-	ContentType string `json:"contentType"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Size        int64     `json:"size"`
+	ContentType string    `json:"contentType"`
+	CreatedAt   time.Time `json:"createdAt"`
 }
 
-func (c *Client) StartUpload(ctx context.Context, contentType string, size int64) (Started, error) {
+// StartUpload opens a multipart upload. name is the original file name,
+// kept by the API for display only; it may be empty.
+func (c *Client) StartUpload(ctx context.Context, contentType string, size int64, name string) (Started, error) {
 	var out Started
-	err := c.call(ctx, http.MethodPost, "/uploads", map[string]any{"contentType": contentType, "size": size}, &out)
+	err := c.call(ctx, http.MethodPost, "/uploads",
+		map[string]any{"contentType": contentType, "size": size, "name": name}, &out)
 	return out, err
 }
 
-func (c *Client) PartURLs(ctx context.Context, key, uploadID string, numbers []int32) ([]PartURL, error) {
+func (c *Client) PartURLs(ctx context.Context, id string, numbers []int32) ([]PartURL, error) {
 	var out struct {
 		Parts []PartURL `json:"parts"`
 	}
-	err := c.call(ctx, http.MethodPost, "/uploads/"+url.PathEscape(key)+"/parts/urls",
-		map[string]any{"uploadId": uploadID, "partNumbers": numbers}, &out)
+	err := c.call(ctx, http.MethodPost, "/uploads/"+url.PathEscape(id)+"/parts/urls",
+		map[string]any{"partNumbers": numbers}, &out)
 	return out.Parts, err
 }
 
-func (c *Client) ListParts(ctx context.Context, key, uploadID string) ([]Part, error) {
+func (c *Client) ListParts(ctx context.Context, id string) ([]Part, error) {
 	var out struct {
 		Parts []Part `json:"parts"`
 	}
-	err := c.call(ctx, http.MethodGet, "/uploads/"+url.PathEscape(key)+"/parts?uploadId="+url.QueryEscape(uploadID), nil, &out)
+	err := c.call(ctx, http.MethodGet, "/uploads/"+url.PathEscape(id)+"/parts", nil, &out)
 	return out.Parts, err
 }
 
-func (c *Client) Complete(ctx context.Context, key, uploadID string, totalParts int) (File, error) {
+func (c *Client) Complete(ctx context.Context, id string, totalParts int) (File, error) {
 	var out File
-	err := c.call(ctx, http.MethodPost, "/uploads/"+url.PathEscape(key)+"/complete",
-		map[string]any{"uploadId": uploadID, "totalParts": totalParts}, &out)
+	err := c.call(ctx, http.MethodPost, "/uploads/"+url.PathEscape(id)+"/complete",
+		map[string]any{"totalParts": totalParts}, &out)
 	return out, err
 }
 
-func (c *Client) Abort(ctx context.Context, key, uploadID string) error {
-	return c.call(ctx, http.MethodDelete, "/uploads/"+url.PathEscape(key)+"?uploadId="+url.QueryEscape(uploadID), nil, nil)
+func (c *Client) Abort(ctx context.Context, id string) error {
+	return c.call(ctx, http.MethodDelete, "/uploads/"+url.PathEscape(id), nil, nil)
 }
 
 func (c *Client) call(ctx context.Context, method, path string, in, out any) error {

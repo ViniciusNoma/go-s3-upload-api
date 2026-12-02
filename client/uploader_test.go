@@ -39,7 +39,7 @@ func TestUpload_SplitsSendsInParallelAndAssembles(t *testing.T) {
 	u.OnStart = func(s client.State) { started = append(started, s) }
 	u.OnProgress = func(p client.Progress) { last = p }
 
-	res, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)))
+	res, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf")
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestUpload_SplitsSendsInParallelAndAssembles(t *testing.T) {
 	if last.BytesDone != int64(len(twelveMiB)) || last.PartsDone != 3 || last.PartsTotal != 3 {
 		t.Fatalf("final progress = %+v", last)
 	}
-	if got := h.Download(t, res.File.Key); !bytes.Equal(got, twelveMiB) {
+	if got := h.Download(t, res.File.ID); !bytes.Equal(got, twelveMiB) {
 		t.Fatalf("downloaded file differs from the original (%d vs %d bytes)", len(got), len(twelveMiB))
 	}
 }
@@ -67,14 +67,14 @@ func TestUpload_RetriesAFailedPartOnly(t *testing.T) {
 		return 0
 	})
 
-	res, err := newUploader(h).Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)))
+	res, err := newUploader(h).Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf")
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
 	if h.AttemptsFor(2) != 3 || h.AttemptsFor(1) != 1 || h.AttemptsFor(3) != 1 {
 		t.Fatalf("attempts = 1:%d 2:%d 3:%d, want 1, 3, 1", h.AttemptsFor(1), h.AttemptsFor(2), h.AttemptsFor(3))
 	}
-	if !bytes.Equal(h.Download(t, res.File.Key), twelveMiB) {
+	if !bytes.Equal(h.Download(t, res.File.ID), twelveMiB) {
 		t.Fatal("assembled file differs after a retried part")
 	}
 }
@@ -88,7 +88,7 @@ func TestUpload_RequestsAFreshURLWhenOneExpires(t *testing.T) {
 		return 0
 	})
 
-	if _, err := newUploader(h).Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB))); err != nil {
+	if _, err := newUploader(h).Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf"); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
 	if h.PresignCount() != 4 {
@@ -109,7 +109,7 @@ func TestUpload_GivesUpAfterMaxAttemptsAndKeepsTheUpload(t *testing.T) {
 	var state client.State
 	u.OnStart = func(s client.State) { state = s }
 
-	_, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)))
+	_, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf")
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -117,7 +117,7 @@ func TestUpload_GivesUpAfterMaxAttemptsAndKeepsTheUpload(t *testing.T) {
 		t.Fatalf("part 2 attempted %d times, want 3", h.AttemptsFor(2))
 	}
 	// The upload stays open so it can be resumed.
-	if _, err := u.Client.ListParts(context.Background(), state.Key, state.UploadID); err != nil {
+	if _, err := u.Client.ListParts(context.Background(), state.ID); err != nil {
 		t.Fatalf("upload should still exist for resuming: %v", err)
 	}
 }
@@ -136,7 +136,7 @@ func TestResume_SendsOnlyTheMissingParts(t *testing.T) {
 	var state client.State
 	u.OnStart = func(s client.State) { state = s }
 
-	if _, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB))); err == nil {
+	if _, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf"); err == nil {
 		t.Fatal("first run should fail on part 3")
 	}
 
@@ -151,14 +151,14 @@ func TestResume_SendsOnlyTheMissingParts(t *testing.T) {
 	if !res.Resumed || res.PartsUploaded != 1 {
 		t.Fatalf("result = %+v", res)
 	}
-	if !bytes.Equal(h.Download(t, res.File.Key), twelveMiB) {
+	if !bytes.Equal(h.Download(t, res.File.ID), twelveMiB) {
 		t.Fatal("resumed file differs from the original")
 	}
 }
 
 func TestResume_RejectsAStateForAnotherFile(t *testing.T) {
 	h := apitest.New(t, apitest.Options{})
-	state := client.State{Key: "abc.pdf", UploadID: "id", Size: 999, PartSize: 5 * mib, PartCount: 1}
+	state := client.State{ID: "0123456789abcdef0123456789abcdef", Size: 999, PartSize: 5 * mib, PartCount: 1}
 	_, err := newUploader(h).Resume(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), state)
 	if !errors.Is(err, client.ErrStateMismatch) {
 		t.Fatalf("err = %v, want ErrStateMismatch", err)
@@ -176,7 +176,7 @@ func TestUpload_StopsWhenTheContextIsCanceled(t *testing.T) {
 		}
 	}
 
-	_, err := u.Upload(ctx, bytes.NewReader(twelveMiB), int64(len(twelveMiB)))
+	_, err := u.Upload(ctx, bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -188,7 +188,7 @@ func TestUpload_StopsWhenTheContextIsCanceled(t *testing.T) {
 func TestUpload_TooLargeFailsBeforeSendingAnyByte(t *testing.T) {
 	h := apitest.New(t, apitest.Options{MultipartMaxBytes: 6 * mib})
 
-	_, err := newUploader(h).Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)))
+	_, err := newUploader(h).Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf")
 	var apiErr *client.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("err = %v, want an APIError 413", err)
@@ -207,21 +207,21 @@ func TestUpload_WaitsOutTheRateLimit(t *testing.T) {
 	u.URLBatch = 1 // one URL request per part: the 2nd and 3rd hit 429
 
 	start := time.Now()
-	res, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)))
+	res, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf")
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
 	if time.Since(start) < time.Second {
 		t.Fatalf("finished in %s; it should have waited Retry-After", time.Since(start))
 	}
-	if !bytes.Equal(h.Download(t, res.File.Key), twelveMiB) {
+	if !bytes.Equal(h.Download(t, res.File.ID), twelveMiB) {
 		t.Fatal("file differs")
 	}
 }
 
 func TestUpload_EmptyFileIsRejectedLocally(t *testing.T) {
 	h := apitest.New(t, apitest.Options{})
-	_, err := newUploader(h).Upload(context.Background(), bytes.NewReader(nil), 0)
+	_, err := newUploader(h).Upload(context.Background(), bytes.NewReader(nil), 0, "big.pdf")
 	if !errors.Is(err, client.ErrEmptyFile) {
 		t.Fatalf("err = %v, want ErrEmptyFile", err)
 	}
@@ -237,7 +237,7 @@ func TestUpload_ProgressIsSafeUnderParallelism(t *testing.T) {
 	var calls atomic.Int64
 	u.OnProgress = func(client.Progress) { calls.Add(1) }
 
-	if _, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB))); err != nil {
+	if _, err := u.Upload(context.Background(), bytes.NewReader(twelveMiB), int64(len(twelveMiB)), "big.pdf"); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() < 3 {

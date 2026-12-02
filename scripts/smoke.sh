@@ -9,12 +9,18 @@ trap 'rm -rf "$TMP"' EXIT
 pass() { printf '  \033[32m✔\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31m✘\033[0m %s\n' "$1"; exit 1; }
 
+command -v jq >/dev/null || fail "jq is required"
+
 expect_status() { # <expected> <description> <curl args...>
   local want=$1 desc=$2; shift 2
   local got
   : > "$TMP/body"
-  got=$(curl -s -o "$TMP/body" -w '%{http_code}' "$@" || true)
+  got=$(curl -s -D "$TMP/headers" -o "$TMP/body" -w '%{http_code}' "$@" || true)
   [[ "$got" == "$want" ]] && pass "$desc ($got)" || fail "$desc: expected $want, got $got — $(cat "$TMP/body")"
+}
+
+header() { # <name>: value of a response header from the last request
+  grep -i "^$1:" "$TMP/headers" | head -1 | cut -d' ' -f2- | tr -d '\r'
 }
 
 echo "Smoke test against $API"
@@ -26,67 +32,74 @@ expect_status 200 "docs page" "$API/docs"
 
 printf 'hello from smoke test' > "$TMP/hello.txt"
 expect_status 201 "text upload" -F "file=@$TMP/hello.txt" "$API/files"
-KEY=$(sed -E 's/.*"key":"([^"]+)".*/\1/' "$TMP/body")
-[[ -n "$KEY" ]] && pass "generated key: $KEY" || fail "upload returned no key"
+ID=$(jq -r .id "$TMP/body")
+[[ "$ID" =~ ^[0-9a-f]{32}$ ]] && pass "generated id: $ID" || fail "upload returned no id"
+[[ "$(jq -r .name "$TMP/body")" == "hello.txt" ]] && pass "original name kept" || fail "name not kept: $(cat "$TMP/body")"
 
 expect_status 200 "list" "$API/files"
-grep -q "$KEY" "$TMP/body" && pass "file shows up in the list" || fail "file missing from the list"
+[[ "$(jq -r '.files[0].id' "$TMP/body")" == "$ID" ]] && pass "newest file comes first in the list" || fail "file missing from the top of the list"
 
-expect_status 200 "download" "$API/files/$KEY"
+expect_status 200 "download" "$API/files/$ID"
 [[ "$(cat "$TMP/body")" == "hello from smoke test" ]] && pass "content intact" || fail "content differs"
+[[ "$(header Content-Disposition)" == 'inline; filename=hello.txt' ]] && pass "Content-Disposition carries the name" || fail "Content-Disposition = $(header Content-Disposition)"
 
-expect_status 200 "presigned URL" "$API/files/$KEY/url"
-URL=$(sed -E 's/.*"url":"([^"]+)".*/\1/' "$TMP/body" | sed 's/\\u0026/\&/g')
+expect_status 200 "presigned URL" "$API/files/$ID/url"
+URL=$(jq -r .url "$TMP/body")
 expect_status 200 "direct download from storage via presigned URL" "$URL"
 
 cp "$(dirname "$0")/../testdata/sample.pdf" "$TMP/photo.png"
-expect_status 201 "PDF named .png is stored with a .pdf key" -F "file=@$TMP/photo.png" "$API/files"
-PDFKEY=$(sed -E 's/.*"key":"([^"]+)".*/\1/' "$TMP/body")
-[[ "$PDFKEY" == *.pdf ]] && pass "key extension follows the content: $PDFKEY" || fail "expected a .pdf key, got $PDFKEY"
-expect_status 204 "delete PDF" -X DELETE "$API/files/$PDFKEY"
+expect_status 201 "PDF named .png is detected as a PDF" -F "file=@$TMP/photo.png" "$API/files"
+PDFID=$(jq -r .id "$TMP/body")
+[[ "$(jq -r .contentType "$TMP/body")" == application/pdf && "$(jq -r .name "$TMP/body")" == photo.png ]] \
+  && pass "type follows the content, name is kept for display" || fail "unexpected file: $(cat "$TMP/body")"
+expect_status 204 "delete PDF" -X DELETE "$API/files/$PDFID"
 
 printf '<html><script>alert(1)</script></html>' > "$TMP/evil.png"
 expect_status 415 "HTML disguised as .png is rejected" -F "file=@$TMP/evil.png" "$API/files"
 
-expect_status 204 "delete" -X DELETE "$API/files/$KEY"
-expect_status 404 "download after delete" "$API/files/$KEY"
+expect_status 400 "a storage key is not an id" "$API/files/$ID.txt"
+expect_status 204 "delete" -X DELETE "$API/files/$ID"
+expect_status 404 "download after delete" "$API/files/$ID"
+expect_status 404 "delete twice" -X DELETE "$API/files/$ID"
+expect_status 200 "list after delete" "$API/files"
+jq -e --arg id "$ID" 'all(.files[]; .id != $id)' "$TMP/body" >/dev/null && pass "deleted file left the list" || fail "deleted file still listed"
 
-# --- Cursor pagination on GET /files ---
+# --- Keyset pagination on GET /files (newest first) ---
 echo "Pagination"
-PAGE_KEYS=()
+PAGE_IDS=()
 for i in 1 2 3; do
   printf 'page item %s' "$i" > "$TMP/page-$i.txt"
   expect_status 201 "upload file $i for pagination" -F "file=@$TMP/page-$i.txt" "$API/files"
-  PAGE_KEYS+=("$(jq -r .key "$TMP/body")")
+  PAGE_IDS+=("$(jq -r .id "$TMP/body")")
 done
 
 expect_status 200 "first page with limit=2" "$API/files?limit=2"
 [[ "$(jq '.files | length' "$TMP/body")" == 2 && "$(jq -r .nextCursor "$TMP/body")" != null ]] \
   && pass "first page has 2 files and a next cursor" || fail "first page should have 2 files and a next cursor"
 
-# Walk every page (the bucket may hold files from earlier runs).
-: > "$TMP/walked.txt"; CURSOR=""; PAGES=0
+# Walk every page (the database may hold files from earlier runs).
+: > "$TMP/walked-ids.txt"; CURSOR=""; PAGES=0
 while :; do
   expect_status 200 "page $((PAGES + 1))" "$API/files?limit=2${CURSOR:+&cursor=$CURSOR}" >/dev/null
-  jq -r '.files[].key' "$TMP/body" >> "$TMP/walked.txt"
+  jq -r '.files[].id' "$TMP/body" >> "$TMP/walked-ids.txt"
   PAGES=$((PAGES + 1))
   CURSOR=$(jq -r '.nextCursor // empty' "$TMP/body")
   [[ -z "$CURSOR" || $PAGES -ge 1000 ]] && break
 done
-[[ "$(sort "$TMP/walked.txt" | uniq -d | wc -l | tr -d ' ')" == 0 ]] && pass "walked $PAGES pages without repeated keys" || fail "a key repeated across pages"
-for k in "${PAGE_KEYS[@]}"; do grep -qx "$k" "$TMP/walked.txt" || fail "uploaded $k is missing from the pages"; done
+[[ "$(sort "$TMP/walked-ids.txt" | uniq -d | wc -l | tr -d ' ')" == 0 ]] && pass "walked $PAGES pages without repeated files" || fail "a file repeated across pages"
+for id in "${PAGE_IDS[@]}"; do grep -qx "$id" "$TMP/walked-ids.txt" || fail "uploaded $id is missing from the pages"; done
 pass "every uploaded file appears exactly once"
-[[ "$(sort "$TMP/walked.txt")" == "$(cat "$TMP/walked.txt")" ]] && pass "keys come sorted across pages" || fail "keys are not sorted across pages"
+[[ "$(head -3 "$TMP/walked-ids.txt" | paste -sd' ' -)" == "${PAGE_IDS[2]} ${PAGE_IDS[1]} ${PAGE_IDS[0]}" ]] \
+  && pass "newest files come first" || fail "expected the 3 new files first, newest first"
 
 expect_status 400 "invalid limit is refused" "$API/files?limit=0"
 expect_status 400 "invalid cursor is refused" "$API/files?cursor=%25%25%25"
-for k in "${PAGE_KEYS[@]}"; do expect_status 204 "delete $k" -X DELETE "$API/files/$k" >/dev/null; done
+for id in "${PAGE_IDS[@]}"; do expect_status 204 "delete $id" -X DELETE "$API/files/$id" >/dev/null; done
 pass "pagination files cleaned up"
 
 
 # --- Multipart upload: parts go straight to the storage via presigned URLs ---
 echo "Multipart upload"
-command -v jq >/dev/null || fail "jq is required for the multipart checks"
 
 post_json() { # <expected> <description> <path> <json>
   expect_status "$1" "$2" -H "Content-Type: application/json" -d "$4" "$API$3"
@@ -101,43 +114,48 @@ put_part() { # <part number> <file>
 { printf '%%PDF-1.4\n'; head -c $((11 * 1024 * 1024)) /dev/urandom; } > "$TMP/big.pdf"
 split -b 5242880 "$TMP/big.pdf" "$TMP/part_"
 
-post_json 201 "start multipart upload" "/uploads" '{"contentType":"application/pdf"}'
-MKEY=$(jq -r .key "$TMP/body"); UPID=$(jq -r .uploadId "$TMP/body")
-[[ "$MKEY" == *.pdf && -n "$UPID" ]] && pass "upload started: $MKEY" || fail "unexpected start response"
+post_json 201 "start multipart upload" "/uploads" '{"contentType":"application/pdf","name":"big.pdf"}'
+MID=$(jq -r .id "$TMP/body")
+[[ "$MID" =~ ^[0-9a-f]{32}$ && "$(jq 'has("uploadId") or has("key")' "$TMP/body")" == false ]] \
+  && pass "upload started: $MID (storage details stay internal)" || fail "unexpected start response: $(cat "$TMP/body")"
+expect_status 404 "file is not visible while uploading" "$API/files/$MID"
 
-post_json 200 "presigned URLs for 3 parts" "/uploads/$MKEY/parts/urls" "{\"uploadId\":\"$UPID\",\"partNumbers\":[1,2,3]}"
+post_json 200 "presigned URLs for 3 parts" "/uploads/$MID/parts/urls" '{"partNumbers":[1,2,3]}'
 cp "$TMP/body" "$TMP/urls.json"
 
 put_part 1 "$TMP/part_aa"
 put_part 3 "$TMP/part_ac"
-post_json 409 "complete with a missing part 2 is refused" "/uploads/$MKEY/complete" "{\"uploadId\":\"$UPID\",\"totalParts\":3}"
+post_json 409 "complete with a missing part 2 is refused" "/uploads/$MID/complete" '{"totalParts":3}'
 
 put_part 2 "$TMP/part_ab"
-expect_status 200 "list uploaded parts" "$API/uploads/$MKEY/parts?uploadId=$UPID"
+expect_status 200 "list uploaded parts" "$API/uploads/$MID/parts"
 [[ "$(jq '.parts | length' "$TMP/body")" == 3 ]] && pass "3 parts received" || fail "expected 3 parts"
 
-post_json 201 "complete multipart upload" "/uploads/$MKEY/complete" "{\"uploadId\":\"$UPID\",\"totalParts\":3}"
+post_json 201 "complete multipart upload" "/uploads/$MID/complete" '{"totalParts":3}'
 [[ "$(jq -r .size "$TMP/body")" == "$(wc -c < "$TMP/big.pdf" | tr -d ' ')" ]] && pass "assembled size matches" || fail "size mismatch"
-post_json 201 "retrying complete is idempotent" "/uploads/$MKEY/complete" "{\"uploadId\":\"$UPID\",\"totalParts\":3}"
+[[ "$(jq -r .id "$TMP/body")" == "$MID" && "$(jq -r .name "$TMP/body")" == big.pdf ]] && pass "same id and name once completed" || fail "unexpected file: $(cat "$TMP/body")"
+post_json 201 "retrying complete is idempotent" "/uploads/$MID/complete" '{"totalParts":3}'
+expect_status 404 "a completed upload takes no more parts" "$API/uploads/$MID/parts"
 
-curl -s -o "$TMP/downloaded.pdf" "$API/files/$MKEY"
+curl -s -o "$TMP/downloaded.pdf" "$API/files/$MID"
 cmp -s "$TMP/big.pdf" "$TMP/downloaded.pdf" && pass "downloaded file is byte-identical to the original" || fail "downloaded file differs"
-expect_status 204 "delete assembled file" -X DELETE "$API/files/$MKEY"
+expect_status 204 "delete assembled file" -X DELETE "$API/files/$MID"
 
 # Declared PNG, sent PDF: the assembled file is rejected and deleted.
 post_json 201 "start upload declaring image/png" "/uploads" '{"contentType":"image/png"}'
-LKEY=$(jq -r .key "$TMP/body"); LUPID=$(jq -r .uploadId "$TMP/body")
-post_json 200 "presigned URL for 1 part" "/uploads/$LKEY/parts/urls" "{\"uploadId\":\"$LUPID\",\"partNumbers\":[1]}"
+LID=$(jq -r .id "$TMP/body")
+post_json 200 "presigned URL for 1 part" "/uploads/$LID/parts/urls" '{"partNumbers":[1]}'
 cp "$TMP/body" "$TMP/urls.json"
 put_part 1 "$(dirname "$0")/../testdata/sample.pdf"
-post_json 415 "content not matching the declared type is refused" "/uploads/$LKEY/complete" "{\"uploadId\":\"$LUPID\",\"totalParts\":1}"
-expect_status 404 "refused file was deleted" "$API/files/$LKEY"
+post_json 415 "content not matching the declared type is refused" "/uploads/$LID/complete" '{"totalParts":1}'
+expect_status 404 "refused file does not exist" "$API/files/$LID"
 
 # Abort
 post_json 201 "start upload to abort" "/uploads" '{"contentType":"text/plain"}'
-AKEY=$(jq -r .key "$TMP/body"); AUPID=$(jq -r .uploadId "$TMP/body")
-expect_status 204 "abort upload" -X DELETE "$API/uploads/$AKEY?uploadId=$AUPID"
-expect_status 404 "aborted upload is gone" "$API/uploads/$AKEY/parts?uploadId=$AUPID"
+AID=$(jq -r .id "$TMP/body")
+expect_status 204 "abort upload" -X DELETE "$API/uploads/$AID"
+expect_status 404 "aborted upload is gone" "$API/uploads/$AID/parts"
+expect_status 404 "aborted upload cannot be completed" -H "Content-Type: application/json" -d '{"totalParts":1}' "$API/uploads/$AID/complete"
 
 
 # --- Uploader CLI: splits a file and sends the parts in parallel, straight to the storage ---
@@ -148,11 +166,11 @@ if command -v go >/dev/null; then
   { printf '%%PDF-1.4\n'; head -c $((30 * 1024 * 1024)) /dev/urandom; } > "$TMP/cli.pdf"
   "$TMP/uploader" -api "$API" -quiet -parallel 4 "$TMP/cli.pdf" > "$TMP/cli.out" 2> "$TMP/cli.err" \
     && pass "uploaded a 30 MiB file in parts with the CLI" || fail "uploader failed: $(cat "$TMP/cli.err")"
-  CLIKEY=$(head -1 "$TMP/cli.out" | awk '{print $2}')
-  curl -s -o "$TMP/cli-downloaded.pdf" "$API/files/$CLIKEY"
+  CLIID=$(tail -1 "$TMP/cli.out" | sed 's#.*/##')
+  curl -s -o "$TMP/cli-downloaded.pdf" "$API/files/$CLIID"
   cmp -s "$TMP/cli.pdf" "$TMP/cli-downloaded.pdf" && pass "CLI upload is byte-identical to the original" || fail "CLI upload differs"
   [[ ! -f "$TMP/cli.pdf.upload.json" ]] && pass "state file removed after success" || fail "state file left behind"
-  expect_status 204 "delete CLI upload" -X DELETE "$API/files/$CLIKEY" >/dev/null
+  expect_status 204 "delete CLI upload" -X DELETE "$API/files/$CLIID" >/dev/null
 else
   echo "  (skipped: Go is not installed)"
 fi
@@ -168,7 +186,7 @@ for _ in $(seq 1 40); do
   code=$(curl -s -D "$TMP/headers" -o "$TMP/body" -w '%{http_code}' -H "Content-Type: application/json" \
     -d '{"contentType":"text/plain"}' "$API/uploads" || true)
   if [[ "$code" == 201 ]]; then
-    STARTED+=("$(jq -r '.key + " " + .uploadId' "$TMP/body")")
+    STARTED+=("$(jq -r .id "$TMP/body")")
     grep -qi '^RateLimit-Limit:' "$TMP/headers" || fail "allowed response is missing RateLimit-Limit"
   elif [[ "$code" == 429 ]]; then
     GOT_429=1; break
@@ -178,18 +196,17 @@ for _ in $(seq 1 40); do
 done
 [[ -n "$GOT_429" ]] && pass "POST /uploads returns 429 after ${#STARTED[@]} requests" || fail "never hit the rate limit"
 
-RETRY=$(grep -i '^Retry-After:' "$TMP/headers" | tr -d '\r' | awk '{print $2}')
+RETRY=$(header Retry-After)
 [[ "$RETRY" =~ ^[0-9]+$ && "$RETRY" -ge 1 ]] && pass "429 carries Retry-After: ${RETRY}s" || fail "missing or invalid Retry-After"
 grep -qi '^RateLimit-Remaining: 0' "$TMP/headers" && pass "429 carries RateLimit-Remaining: 0" || fail "missing RateLimit-Remaining"
 [[ "$(jq -r .error "$TMP/body")" == "rate limit exceeded" ]] && pass "429 body explains the error" || fail "unexpected 429 body"
 
 sleep "$RETRY"
 post_json 201 "a request fits again after Retry-After" "/uploads" '{"contentType":"text/plain"}'
-STARTED+=("$(jq -r '.key + " " + .uploadId' "$TMP/body")")
+STARTED+=("$(jq -r .id "$TMP/body")")
 
-for s in "${STARTED[@]}"; do
-  read -r k u <<<"$s"
-  expect_status 204 "abort $k" -X DELETE "$API/uploads/$k?uploadId=$u" >/dev/null
+for id in "${STARTED[@]}"; do
+  expect_status 204 "abort $id" -X DELETE "$API/uploads/$id" >/dev/null
 done
 pass "aborted the ${#STARTED[@]} uploads opened by this check"
 

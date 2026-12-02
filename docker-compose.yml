@@ -23,6 +23,24 @@ services:
       timeout: 2s
       retries: 15
 
+  # File metadata (the source of truth for which files exist). The API applies
+  # its migrations on start. Port exposed for `make run` and inspection (psql).
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-api}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-api}
+      POSTGRES_DB: files
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-api}", "-d", "files"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
   api:
     build: .
     depends_on:
@@ -30,7 +48,10 @@ services:
         condition: service_started
       redis:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
     environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-api}:${POSTGRES_PASSWORD:-api}@postgres:5432/files?sslmode=disable
       RATE_LIMIT_DRIVER: redis
       REDIS_URL: redis://redis:6379
       # Short window so the e2e checks recover quickly; the code default is 1m.
@@ -53,3 +74,4 @@ services:
 
 volumes:
   storage-data:
+  postgres-data:

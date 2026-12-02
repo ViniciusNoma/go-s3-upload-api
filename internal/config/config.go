@@ -15,9 +15,18 @@ const (
 	DriverMemory = "memory" // in-process storage: no Docker needed, data is lost on restart
 )
 
+// Metadata drivers selectable via METADATA_DRIVER.
+const (
+	MetadataPostgres = "postgres"
+	MetadataMemory   = "memory" // in-process: no Docker needed, metadata is lost on restart
+)
+
 type Config struct {
 	Port          string
 	StorageDriver string
+
+	MetadataDriver string // postgres | memory; defaults to memory only with memory storage
+	DatabaseURL    string // required when MetadataDriver is postgres
 
 	S3Region         string
 	S3Bucket         string
@@ -99,6 +108,9 @@ func Load() (Config, error) {
 	if err := loadRateLimit(&cfg); err != nil {
 		return cfg, err
 	}
+	if err := loadMetadata(&cfg); err != nil {
+		return cfg, err
+	}
 
 	switch cfg.StorageDriver {
 	case DriverS3:
@@ -113,6 +125,29 @@ func Load() (Config, error) {
 		cfg.S3PublicEndpoint = cfg.S3Endpoint
 	}
 	return cfg, nil
+}
+
+// loadMetadata picks where file records live. The default follows the
+// storage: real storage needs metadata that survives restarts, while the
+// in-memory storage pairs with in-memory metadata for runs without Docker.
+func loadMetadata(cfg *Config) error {
+	def := MetadataPostgres
+	if cfg.StorageDriver == DriverMemory {
+		def = MetadataMemory
+	}
+	cfg.MetadataDriver = strings.ToLower(strings.TrimSpace(getEnv("METADATA_DRIVER", def)))
+	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
+
+	switch cfg.MetadataDriver {
+	case MetadataMemory:
+	case MetadataPostgres:
+		if cfg.DatabaseURL == "" {
+			return fmt.Errorf("DATABASE_URL is required when METADATA_DRIVER=postgres")
+		}
+	default:
+		return fmt.Errorf("invalid METADATA_DRIVER %q (use %q or %q)", cfg.MetadataDriver, MetadataPostgres, MetadataMemory)
+	}
+	return nil
 }
 
 func getEnv(key, fallback string) string {

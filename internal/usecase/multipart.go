@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -16,32 +17,39 @@ import (
 type MultipartOptions struct {
 	Policy     domain.UploadPolicy
 	PresignTTL time.Duration
+	Log        *slog.Logger // best-effort cleanups that fail are logged here; nil = discard
 }
 
 // Multipart groups the multipart upload use cases. Clients send the bytes
 // straight to the storage through presigned URLs; the API only coordinates
 // and validates the result, so large files never go through it.
+//
+// Clients only know the public file ID. The object key and the storage's
+// upload ID live in the file record (status uploading while parts arrive).
 type Multipart struct {
 	files FileStorage
 	parts MultipartStorage
+	repo  FileRepository
 	ids   IDGenerator
 	opts  MultipartOptions
+	log   *slog.Logger
 }
 
-func NewMultipart(files FileStorage, parts MultipartStorage, ids IDGenerator, opts MultipartOptions) *Multipart {
-	return &Multipart{files: files, parts: parts, ids: ids, opts: opts}
+func NewMultipart(files FileStorage, parts MultipartStorage, repo FileRepository, ids IDGenerator, opts MultipartOptions) *Multipart {
+	return &Multipart{files: files, parts: parts, repo: repo, ids: ids, opts: opts, log: loggerOrDiscard(opts.Log)}
 }
 
 // StartInput opens a multipart upload. Size is optional (0 = unknown); when
 // given, oversized files are rejected up front and a part plan is returned.
+// Name is the client's file name, stored for display only.
 type StartInput struct {
 	ContentType string
 	Size        int64
+	Name        string
 }
 
 type StartedUpload struct {
-	Key           string
-	UploadID      string
+	ID            string
 	MinPartSize   int64
 	MaxPartNumber int
 	MaxSize       int64
@@ -59,28 +67,48 @@ type PartURLs struct {
 	ExpiresIn time.Duration
 }
 
-// Start opens a multipart upload. The content type must be declared now
-// because S3 fixes it when the upload is created; Complete later checks
-// that the bytes actually match it.
+// Start opens a multipart upload: a pending record, then the storage upload,
+// then the record moves to uploading with the storage's upload ID. The
+// content type must be declared now because S3 fixes it when the upload is
+// created; Complete later checks that the bytes actually match it.
 func (m *Multipart) Start(ctx context.Context, in StartInput) (StartedUpload, error) {
 	if !m.opts.Policy.AllowsContentType(in.ContentType) {
 		return StartedUpload{}, domain.ErrContentTypeNotAllowed
 	}
-	// Checked before opening anything: no multipart upload is left behind.
+	// Checked before writing anything: nothing is left behind.
 	plan, err := domain.PlanParts(in.Size, m.opts.Policy.MaxBytes)
 	if err != nil {
 		return StartedUpload{}, err
 	}
 	contentType := domain.NormalizeContentType(in.ContentType)
-	key := domain.NewKey(m.ids.NewID(), contentType)
+	id := m.ids.NewID()
 
-	uploadID, err := m.parts.CreateMultipart(ctx, key, contentType)
+	rec, err := m.repo.Create(ctx, domain.FileRecord{
+		ID:           id,
+		Key:          domain.NewKey(id, contentType),
+		OriginalName: domain.SanitizeName(in.Name),
+		ContentType:  contentType,
+		Size:         in.Size, // declared; replaced by the real size on Complete
+	})
 	if err != nil {
+		return StartedUpload{}, fmt.Errorf("save file record: %w", err)
+	}
+
+	uploadID, err := m.parts.CreateMultipart(ctx, rec.Key, contentType)
+	if err != nil {
+		markFailed(ctx, m.repo, m.log, id, domain.StatusPending)
 		return StartedUpload{}, fmt.Errorf("start multipart upload: %w", err)
 	}
+	if _, err := m.repo.Transition(ctx, StatusChange{
+		ID: id, From: domain.StatusPending, To: domain.StatusUploading, UploadID: uploadID,
+	}); err != nil {
+		m.abortQuietly(ctx, rec.Key, uploadID)
+		markFailed(ctx, m.repo, m.log, id, domain.StatusPending)
+		return StartedUpload{}, fmt.Errorf("record multipart upload: %w", err)
+	}
+
 	return StartedUpload{
-		Key:           key,
-		UploadID:      uploadID,
+		ID:            id,
 		MinPartSize:   domain.MinPartSize,
 		MaxPartNumber: domain.MaxPartNumber,
 		MaxSize:       m.opts.Policy.MaxBytes,
@@ -90,22 +118,26 @@ func (m *Multipart) Start(ctx context.Context, in StartInput) (StartedUpload, er
 }
 
 // PartURLs presigns one upload URL per requested part number.
-func (m *Multipart) PartURLs(ctx context.Context, key, uploadID string, numbers []int32) (PartURLs, error) {
-	if err := validateUploadRef(key, uploadID); err != nil {
+func (m *Multipart) PartURLs(ctx context.Context, id string, numbers []int32) (PartURLs, error) {
+	if err := domain.ValidateID(id); err != nil {
 		return PartURLs{}, err
 	}
 	if err := domain.ValidatePartNumbers(numbers); err != nil {
 		return PartURLs{}, err
 	}
+	rec, err := m.openUpload(ctx, id)
+	if err != nil {
+		return PartURLs{}, err
+	}
 	// Presigning is a local signature and does not check the upload exists;
 	// listing parts does, so clients get a 404 now instead of failed PUTs later.
-	if _, err := m.parts.ListParts(ctx, key, uploadID); err != nil {
+	if _, err := m.parts.ListParts(ctx, rec.Key, rec.UploadID); err != nil {
 		return PartURLs{}, err
 	}
 
 	urls := make([]PartURL, len(numbers))
 	for i, n := range numbers {
-		url, err := m.parts.PresignUploadPart(ctx, key, uploadID, n, m.opts.PresignTTL)
+		url, err := m.parts.PresignUploadPart(ctx, rec.Key, rec.UploadID, n, m.opts.PresignTTL)
 		if err != nil {
 			return PartURLs{}, fmt.Errorf("presign part %d: %w", n, err)
 		}
@@ -115,11 +147,15 @@ func (m *Multipart) PartURLs(ctx context.Context, key, uploadID string, numbers 
 }
 
 // ListParts returns the parts already received, so clients can resume.
-func (m *Multipart) ListParts(ctx context.Context, key, uploadID string) ([]domain.Part, error) {
-	if err := validateUploadRef(key, uploadID); err != nil {
+func (m *Multipart) ListParts(ctx context.Context, id string) ([]domain.Part, error) {
+	if err := domain.ValidateID(id); err != nil {
 		return nil, err
 	}
-	return m.parts.ListParts(ctx, key, uploadID)
+	rec, err := m.openUpload(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return m.parts.ListParts(ctx, rec.Key, rec.UploadID)
 }
 
 // Complete assembles the file after checking that:
@@ -129,60 +165,123 @@ func (m *Multipart) ListParts(ctx context.Context, key, uploadID string) ([]doma
 //   - the assembled bytes match the declared content type (otherwise the
 //     object is deleted).
 //
-// It is idempotent: retrying after a lost response returns the stored file.
-func (m *Multipart) Complete(ctx context.Context, key, uploadID string, totalParts int) (domain.File, error) {
-	if err := validateUploadRef(key, uploadID); err != nil {
-		return domain.File{}, err
+// It is idempotent: a retry after a lost response returns the ready file,
+// and a retry after a crash between assembling and recording finishes the
+// record from the assembled object.
+func (m *Multipart) Complete(ctx context.Context, id string, totalParts int) (domain.FileRecord, error) {
+	if err := domain.ValidateID(id); err != nil {
+		return domain.FileRecord{}, err
 	}
 	if totalParts < 1 || totalParts > domain.MaxPartNumber {
-		return domain.File{}, fmt.Errorf("%w: total parts must be between 1 and %d", domain.ErrInvalidPartNumber, domain.MaxPartNumber)
+		return domain.FileRecord{}, fmt.Errorf("%w: total parts must be between 1 and %d", domain.ErrInvalidPartNumber, domain.MaxPartNumber)
 	}
 
-	parts, err := m.parts.ListParts(ctx, key, uploadID)
+	rec, err := m.record(ctx, id)
+	if err != nil {
+		return domain.FileRecord{}, err
+	}
+	switch rec.Status {
+	case domain.StatusReady:
+		return rec, nil // retry after a lost response
+	case domain.StatusUploading:
+	default:
+		return domain.FileRecord{}, domain.ErrUploadNotFound
+	}
+
+	parts, err := m.parts.ListParts(ctx, rec.Key, rec.UploadID)
 	if errors.Is(err, domain.ErrUploadNotFound) {
-		return m.alreadyCompleted(ctx, key)
+		return m.finish(ctx, rec) // assembled by an earlier Complete that did not record it
 	}
 	if err != nil {
-		return domain.File{}, err
+		return domain.FileRecord{}, err
 	}
 
 	size, err := domain.ValidateCompleteParts(parts, totalParts)
 	if err != nil {
-		return domain.File{}, err
+		return domain.FileRecord{}, err
 	}
 	if size > m.opts.Policy.MaxBytes {
-		if err := m.parts.AbortMultipart(ctx, key, uploadID); err != nil {
-			return domain.File{}, fmt.Errorf("abort oversized upload: %w", err)
+		if err := m.parts.AbortMultipart(ctx, rec.Key, rec.UploadID); err != nil {
+			return domain.FileRecord{}, fmt.Errorf("abort oversized upload: %w", err)
 		}
-		return domain.File{}, domain.ErrFileTooLarge
+		markFailed(ctx, m.repo, m.log, id, domain.StatusUploading)
+		return domain.FileRecord{}, domain.ErrFileTooLarge
 	}
 
-	if err := m.parts.CompleteMultipart(ctx, key, uploadID, parts); err != nil {
-		if errors.Is(err, domain.ErrUploadNotFound) {
-			return m.alreadyCompleted(ctx, key)
-		}
-		return domain.File{}, err
+	err = m.parts.CompleteMultipart(ctx, rec.Key, rec.UploadID, parts)
+	if err != nil && !errors.Is(err, domain.ErrUploadNotFound) {
+		return domain.FileRecord{}, err
 	}
-
-	return m.verifyContent(ctx, key)
+	return m.finish(ctx, rec)
 }
 
-// Abort cancels the upload and discards its parts.
-func (m *Multipart) Abort(ctx context.Context, key, uploadID string) error {
-	if err := validateUploadRef(key, uploadID); err != nil {
+// Abort cancels the upload and discards its parts. The record is marked
+// failed first, so a Complete racing with it cannot turn it ready; if
+// discarding the parts then fails, the storage lifecycle rule removes them.
+func (m *Multipart) Abort(ctx context.Context, id string) error {
+	if err := domain.ValidateID(id); err != nil {
 		return err
 	}
-	return m.parts.AbortMultipart(ctx, key, uploadID)
+	rec, err := m.openUpload(ctx, id)
+	if err != nil {
+		return err
+	}
+	_, err = m.repo.Transition(ctx, StatusChange{ID: id, From: domain.StatusUploading, To: domain.StatusFailed})
+	if errors.Is(err, domain.ErrStatusConflict) {
+		return domain.ErrUploadNotFound // completed or aborted concurrently
+	}
+	if err != nil {
+		return fmt.Errorf("mark upload failed: %w", err)
+	}
+	m.abortQuietly(ctx, rec.Key, rec.UploadID)
+	return nil
 }
 
-// alreadyCompleted handles a missing upload: if the object exists, a previous
-// Complete succeeded and this is a retry.
-func (m *Multipart) alreadyCompleted(ctx context.Context, key string) (domain.File, error) {
-	file, err := m.files.Stat(ctx, key)
+// finish checks the assembled object and records the outcome:
+//   - no object: the upload is gone (aborted or expired), so the file failed;
+//   - wrong content: the object is deleted and the file failed;
+//   - otherwise the file is ready, with the real size.
+func (m *Multipart) finish(ctx context.Context, rec domain.FileRecord) (domain.FileRecord, error) {
+	file, err := m.verifyContent(ctx, rec.Key)
 	if errors.Is(err, domain.ErrNotFound) {
-		return domain.File{}, domain.ErrUploadNotFound
+		markFailed(ctx, m.repo, m.log, rec.ID, domain.StatusUploading)
+		return domain.FileRecord{}, domain.ErrUploadNotFound
 	}
-	return file, err
+	if errors.Is(err, domain.ErrContentTypeMismatch) {
+		markFailed(ctx, m.repo, m.log, rec.ID, domain.StatusUploading)
+		return domain.FileRecord{}, err
+	}
+	if err != nil {
+		return domain.FileRecord{}, err
+	}
+
+	ready, err := m.repo.Transition(ctx, StatusChange{
+		ID: rec.ID, From: domain.StatusUploading, To: domain.StatusReady, Size: file.Size,
+	})
+	if errors.Is(err, domain.ErrStatusConflict) {
+		return m.afterConflict(ctx, rec)
+	}
+	if err != nil {
+		return domain.FileRecord{}, fmt.Errorf("mark file ready: %w", err)
+	}
+	return ready, nil
+}
+
+// afterConflict handles a record moved by someone else while completing:
+// a concurrent Complete made it ready (fine), or an Abort made it failed
+// (the object just assembled must not stay behind).
+func (m *Multipart) afterConflict(ctx context.Context, rec domain.FileRecord) (domain.FileRecord, error) {
+	cur, err := m.repo.Get(ctx, rec.ID)
+	if err != nil {
+		return domain.FileRecord{}, err
+	}
+	if cur.Status == domain.StatusReady {
+		return cur, nil
+	}
+	if err := m.files.Delete(context.WithoutCancel(ctx), rec.Key); err != nil {
+		m.log.WarnContext(ctx, "object of an aborted upload not removed", "id", rec.ID, "key", rec.Key, "err", err)
+	}
+	return domain.FileRecord{}, domain.ErrUploadNotFound
 }
 
 // verifyContent sniffs the head of the assembled object and deletes it when
@@ -190,7 +289,7 @@ func (m *Multipart) alreadyCompleted(ctx context.Context, key string) (domain.Fi
 func (m *Multipart) verifyContent(ctx context.Context, key string) (domain.File, error) {
 	body, file, err := m.files.Get(ctx, key)
 	if err != nil {
-		return domain.File{}, fmt.Errorf("read assembled file: %w", err)
+		return domain.File{}, err
 	}
 	head := make([]byte, sniffLen)
 	n, err := io.ReadFull(body, head)
@@ -209,9 +308,32 @@ func (m *Multipart) verifyContent(ctx context.Context, key string) (domain.File,
 	return file, nil
 }
 
-func validateUploadRef(key, uploadID string) error {
-	if err := domain.ValidateKey(key); err != nil {
-		return err
+// record returns the file record, mapping "no such file" to "no such upload".
+func (m *Multipart) record(ctx context.Context, id string) (domain.FileRecord, error) {
+	rec, err := m.repo.Get(ctx, id)
+	if errors.Is(err, domain.ErrNotFound) {
+		return domain.FileRecord{}, domain.ErrUploadNotFound
 	}
-	return domain.ValidateUploadID(uploadID)
+	return rec, err
+}
+
+// openUpload returns the record of an upload still receiving parts.
+func (m *Multipart) openUpload(ctx context.Context, id string) (domain.FileRecord, error) {
+	rec, err := m.record(ctx, id)
+	if err != nil {
+		return domain.FileRecord{}, err
+	}
+	if rec.Status != domain.StatusUploading {
+		return domain.FileRecord{}, domain.ErrUploadNotFound
+	}
+	return rec, nil
+}
+
+// abortQuietly discards a storage upload on a best-effort basis: the bucket
+// lifecycle rule removes whatever is left after MULTIPART_ABORT_AFTER_DAYS.
+func (m *Multipart) abortQuietly(ctx context.Context, key, uploadID string) {
+	err := m.parts.AbortMultipart(context.WithoutCancel(ctx), key, uploadID)
+	if err != nil && !errors.Is(err, domain.ErrUploadNotFound) {
+		m.log.WarnContext(ctx, "multipart upload not aborted; the lifecycle rule removes it", "key", key, "err", err)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"time"
@@ -19,11 +20,36 @@ import (
 
 // FileService is what the handler needs from the use cases.
 type FileService interface {
-	Upload(ctx context.Context, in usecase.UploadInput) (domain.File, error)
-	Download(ctx context.Context, key string) (io.ReadCloser, domain.File, error)
+	Upload(ctx context.Context, in usecase.UploadInput) (domain.FileRecord, error)
+	Download(ctx context.Context, id string) (io.ReadCloser, domain.FileRecord, error)
 	List(ctx context.Context, in usecase.ListInput) (usecase.FilesPage, error)
-	Delete(ctx context.Context, key string) error
-	DownloadURL(ctx context.Context, key string) (usecase.DownloadURL, error)
+	Delete(ctx context.Context, id string) error
+	DownloadURL(ctx context.Context, id string) (usecase.DownloadURL, error)
+}
+
+// fileView is the JSON shape of a file. The storage key and upload ID stay
+// internal: clients only ever see the public ID.
+type fileView struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Size        int64     `json:"size"`
+	ContentType string    `json:"contentType"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+func viewOf(rec domain.FileRecord) fileView {
+	return fileView{
+		ID: rec.ID, Name: rec.OriginalName, Size: rec.Size,
+		ContentType: rec.ContentType, CreatedAt: rec.CreatedAt,
+	}
+}
+
+func viewsOf(recs []domain.FileRecord) []fileView {
+	out := make([]fileView, len(recs))
+	for i, r := range recs {
+		out[i] = viewOf(r)
+	}
+	return out
 }
 
 const (
@@ -50,16 +76,16 @@ func NewRouter(svc FileService, uploads UploadService, log *slog.Logger, maxUplo
 	mux.HandleFunc("GET /docs", serveStatic("text/html; charset=utf-8", api.DocsPage))
 	mux.Handle("POST /files", h.limited(RouteUpload, h.upload))
 	mux.HandleFunc("GET /files", h.list)
-	mux.HandleFunc("GET /files/{key}", h.download)
-	mux.Handle("GET /files/{key}/url", h.limited(RouteDownloadURL, h.downloadURL))
-	mux.HandleFunc("DELETE /files/{key}", h.delete)
+	mux.HandleFunc("GET /files/{id}", h.download)
+	mux.Handle("GET /files/{id}/url", h.limited(RouteDownloadURL, h.downloadURL))
+	mux.HandleFunc("DELETE /files/{id}", h.delete)
 
 	// Multipart uploads: clients send parts straight to the storage.
 	mux.Handle("POST /uploads", h.limited(RouteStartMultipart, h.startUpload))
-	mux.Handle("POST /uploads/{key}/parts/urls", h.limited(RoutePartURLs, h.partURLs))
-	mux.HandleFunc("GET /uploads/{key}/parts", h.listParts)
-	mux.HandleFunc("POST /uploads/{key}/complete", h.completeUpload)
-	mux.HandleFunc("DELETE /uploads/{key}", h.abortUpload)
+	mux.Handle("POST /uploads/{id}/parts/urls", h.limited(RoutePartURLs, h.partURLs))
+	mux.HandleFunc("GET /uploads/{id}/parts", h.listParts)
+	mux.HandleFunc("POST /uploads/{id}/complete", h.completeUpload)
+	mux.HandleFunc("DELETE /uploads/{id}", h.abortUpload)
 
 	return recoverer(log, requestLogger(log, mux))
 }
@@ -76,8 +102,8 @@ func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.MultipartForm.RemoveAll()
 
-	// The client file name is ignored on purpose: the key extension comes from
-	// the detected content type.
+	// The client file name is kept for display only (sanitized by the use
+	// case); the key extension comes from the detected content type.
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		h.writeError(w, r, err)
@@ -88,13 +114,14 @@ func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
 	created, err := h.svc.Upload(r.Context(), usecase.UploadInput{
 		Size: header.Size,
 		Body: file,
+		Name: header.Filename,
 	})
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	w.Header().Set("Location", "/files/"+created.Key)
-	writeJSON(w, http.StatusCreated, created)
+	w.Header().Set("Location", "/files/"+created.ID)
+	writeJSON(w, http.StatusCreated, viewOf(created))
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
@@ -118,31 +145,36 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if page.NextCursor != "" {
 		next = &page.NextCursor
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"files": page.Files, "nextCursor": next})
+	writeJSON(w, http.StatusOK, map[string]any{"files": viewsOf(page.Files), "nextCursor": next})
 }
 
 func (h *handler) download(w http.ResponseWriter, r *http.Request) {
-	body, meta, err := h.svc.Download(r.Context(), r.PathValue("key"))
+	body, rec, err := h.svc.Download(r.Context(), r.PathValue("id"))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
 	defer body.Close()
 
-	w.Header().Set("Content-Type", meta.ContentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+	w.Header().Set("Content-Type", rec.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(rec.Size, 10))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !meta.LastModified.IsZero() {
-		w.Header().Set("Last-Modified", meta.LastModified.UTC().Format(http.TimeFormat))
+	w.Header().Set("Last-Modified", rec.UpdatedAt.UTC().Format(http.TimeFormat))
+	if rec.OriginalName != "" {
+		// FormatMediaType quotes the name and switches to RFC 2231
+		// (filename*=utf-8''...) for non-ASCII names.
+		if cd := mime.FormatMediaType("inline", map[string]string{"filename": rec.OriginalName}); cd != "" {
+			w.Header().Set("Content-Disposition", cd)
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 	if _, err := io.Copy(w, body); err != nil {
-		h.log.WarnContext(r.Context(), "download interrupted", "key", meta.Key, "err", err)
+		h.log.WarnContext(r.Context(), "download interrupted", "id", rec.ID, "err", err)
 	}
 }
 
 func (h *handler) downloadURL(w http.ResponseWriter, r *http.Request) {
-	url, err := h.svc.DownloadURL(r.Context(), r.PathValue("key"))
+	url, err := h.svc.DownloadURL(r.Context(), r.PathValue("id"))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -154,7 +186,7 @@ func (h *handler) downloadURL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) delete(w http.ResponseWriter, r *http.Request) {
-	if err := h.svc.Delete(r.Context(), r.PathValue("key")); err != nil {
+	if err := h.svc.Delete(r.Context(), r.PathValue("id")); err != nil {
 		h.writeError(w, r, err)
 		return
 	}
@@ -178,7 +210,7 @@ func statusFor(err error) (int, string) {
 		return http.StatusRequestEntityTooLarge, domain.ErrFileTooLarge.Error()
 	case errors.Is(err, domain.ErrContentTypeNotAllowed), errors.Is(err, domain.ErrContentTypeMismatch):
 		return http.StatusUnsupportedMediaType, err.Error()
-	case errors.Is(err, domain.ErrEmptyFile), errors.Is(err, domain.ErrInvalidKey),
+	case errors.Is(err, domain.ErrEmptyFile), errors.Is(err, domain.ErrInvalidID),
 		errors.Is(err, domain.ErrInvalidUploadID), errors.Is(err, domain.ErrInvalidPartNumber),
 		errors.Is(err, errBadJSON), errors.Is(err, domain.ErrInvalidPageSize),
 		errors.Is(err, domain.ErrInvalidCursor), errors.Is(err, domain.ErrInvalidSize):

@@ -84,13 +84,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	var res client.Result
 	if st, ok := loadState(*statePath); ok {
-		fmt.Fprintf(stderr, "resuming upload %s (%d parts of %s)\n", st.Key, st.PartCount, humanBytes(st.PartSize))
+		fmt.Fprintf(stderr, "resuming upload %s (%d parts of %s)\n", st.ID, st.PartCount, humanBytes(st.PartSize))
 		res, err = u.Resume(ctx, f, info.Size(), st)
 	} else {
 		if !*quiet {
 			fmt.Fprintf(stderr, "uploading %s (%s)\n", info.Name(), humanBytes(info.Size()))
 		}
-		res, err = u.Upload(ctx, f, info.Size())
+		res, err = u.Upload(ctx, f, info.Size(), info.Name())
 	}
 	if !*quiet {
 		fmt.Fprintln(stderr)
@@ -100,8 +100,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return handleError(err, u, *statePath, stderr)
 	}
 	_ = os.Remove(*statePath)
-	fmt.Fprintf(stdout, "uploaded %s (%s, %d bytes, %d parts sent)\n%s/files/%s\n",
-		res.File.Key, res.File.ContentType, res.File.Size, res.PartsUploaded, *api, res.File.Key)
+	fmt.Fprintf(stdout, "uploaded %s as %s (%s, %d bytes, %d parts sent)\n%s/files/%s\n",
+		res.File.Name, res.File.ID, res.File.ContentType, res.File.Size, res.PartsUploaded, *api, res.File.ID)
 	return 0
 }
 
@@ -122,7 +122,7 @@ func handleError(err error, u *client.Uploader, statePath string, stderr io.Writ
 	var apiErr *client.APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusTooManyRequests {
 		if st, ok := loadState(statePath); ok {
-			_ = u.Client.Abort(context.Background(), st.Key, st.UploadID)
+			_ = u.Client.Abort(context.Background(), st.ID)
 		}
 		_ = os.Remove(statePath)
 		fmt.Fprintln(stderr, "error:", err)
@@ -147,7 +147,7 @@ func loadState(path string) (client.State, bool) {
 		return client.State{}, false
 	}
 	var s client.State
-	if json.Unmarshal(b, &s) != nil || s.Key == "" || s.UploadID == "" {
+	if json.Unmarshal(b, &s) != nil || s.ID == "" {
 		return client.State{}, false
 	}
 	return s, true

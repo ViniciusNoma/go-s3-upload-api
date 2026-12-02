@@ -17,6 +17,7 @@ import (
 
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/httpapi"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/idgen"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/metadata/memmeta"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/storage/memory"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/domain"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/usecase"
@@ -63,10 +64,11 @@ func New(t testing.TB, o Options) *Harness {
 	store := presignStore{Storage: h.store, h: h}
 	policy := domain.UploadPolicy{MaxBytes: o.MultipartMaxBytes, AllowedContentTypes: []string{"application/pdf", "text/plain"}}
 
-	files := usecase.NewFiles(store, idgen.Random{}, usecase.Options{
+	repo := memmeta.New(time.Now)
+	files := usecase.NewFiles(store, repo, idgen.Random{}, usecase.Options{
 		Policy: domain.UploadPolicy{MaxBytes: 1 << 20, AllowedContentTypes: policy.AllowedContentTypes}, PresignTTL: time.Minute,
 	})
-	uploads := usecase.NewMultipart(store, store, idgen.Random{}, usecase.MultipartOptions{Policy: policy, PresignTTL: time.Minute})
+	uploads := usecase.NewMultipart(store, store, repo, idgen.Random{}, usecase.MultipartOptions{Policy: policy, PresignTTL: time.Minute})
 	api := httpapi.NewRouter(files, uploads, slog.New(slog.NewTextHandler(io.Discard, nil)), 1<<20, o.RateLimit)
 
 	mux := http.NewServeMux()
@@ -146,15 +148,15 @@ func (h *Harness) PresignCount() int {
 }
 
 // Download fetches the assembled file through the API.
-func (h *Harness) Download(t testing.TB, key string) []byte {
+func (h *Harness) Download(t testing.TB, id string) []byte {
 	t.Helper()
-	resp, err := http.Get(h.srv.URL + "/files/" + key)
+	resp, err := http.Get(h.srv.URL + "/files/" + id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Download %s: status %d", key, resp.StatusCode)
+		t.Fatalf("Download %s: status %d", id, resp.StatusCode)
 	}
 	b, _ := io.ReadAll(resp.Body)
 	return b

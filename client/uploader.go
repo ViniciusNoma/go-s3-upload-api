@@ -21,8 +21,7 @@ var (
 // State identifies an upload in progress. Persist it (see OnStart) to resume
 // after a crash or Ctrl+C.
 type State struct {
-	Key         string `json:"key"`
-	UploadID    string `json:"uploadId"`
+	ID          string `json:"id"`
 	Size        int64  `json:"size"`
 	PartSize    int64  `json:"partSize"`
 	PartCount   int    `json:"partCount"`
@@ -62,8 +61,9 @@ type Uploader struct {
 	OnProgress func(Progress) // called after each finished part (serialized)
 }
 
-// Upload sends a new file of the given size read from r.
-func (u *Uploader) Upload(ctx context.Context, r io.ReaderAt, size int64) (Result, error) {
+// Upload sends a new file of the given size read from r. name is the
+// original file name, kept by the API for display only; it may be empty.
+func (u *Uploader) Upload(ctx context.Context, r io.ReaderAt, size int64, name string) (Result, error) {
 	if size <= 0 {
 		return Result{}, ErrEmptyFile
 	}
@@ -71,12 +71,12 @@ func (u *Uploader) Upload(ctx context.Context, r io.ReaderAt, size int64) (Resul
 	if err != nil {
 		return Result{}, err
 	}
-	started, err := u.Client.StartUpload(ctx, contentType, size)
+	started, err := u.Client.StartUpload(ctx, contentType, size, name)
 	if err != nil {
 		return Result{}, err
 	}
 	st := State{
-		Key: started.Key, UploadID: started.UploadID, Size: size,
+		ID: started.ID, Size: size,
 		PartSize: started.PartSize, PartCount: started.PartCount, ContentType: contentType,
 	}
 	if st.PartCount == 0 {
@@ -94,7 +94,7 @@ func (u *Uploader) Resume(ctx context.Context, r io.ReaderAt, size int64, st Sta
 	if st.Size != size || st.PartSize <= 0 || st.PartCount != int(ceilDiv(size, st.PartSize)) {
 		return Result{}, ErrStateMismatch
 	}
-	stored, err := u.Client.ListParts(ctx, st.Key, st.UploadID)
+	stored, err := u.Client.ListParts(ctx, st.ID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -170,7 +170,7 @@ func (u *Uploader) run(parent context.Context, r io.ReaderAt, st State, done map
 produce:
 	for i := 0; i < len(pending); i += batch {
 		nums := pending[i:min(i+batch, len(pending))]
-		urls, err := u.Client.PartURLs(ctx, st.Key, st.UploadID, nums)
+		urls, err := u.Client.PartURLs(ctx, st.ID, nums)
 		if err != nil {
 			fail(err)
 			break
@@ -193,7 +193,7 @@ produce:
 		return Result{}, firstErr
 	}
 
-	file, err := u.Client.Complete(parent, st.Key, st.UploadID, st.PartCount)
+	file, err := u.Client.Complete(parent, st.ID, st.PartCount)
 	if err != nil {
 		return Result{}, err
 	}
@@ -221,7 +221,7 @@ func (u *Uploader) sendPart(ctx context.Context, r io.ReaderAt, st State, j job)
 		}
 		switch {
 		case status == http.StatusForbidden:
-			fresh, err := u.Client.PartURLs(ctx, st.Key, st.UploadID, []int32{j.part})
+			fresh, err := u.Client.PartURLs(ctx, st.ID, []int32{j.part})
 			if err != nil {
 				return fmt.Errorf("part %d: refresh url: %w", j.part, err)
 			}

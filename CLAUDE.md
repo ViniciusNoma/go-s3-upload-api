@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Go REST API for file upload/download on S3-compatible storage. Portfolio project: Clean Architecture + TDD.
+Go REST API for file upload/download on S3-compatible storage, with file metadata in Postgres. Portfolio project: Clean Architecture + TDD.
 
 ## Architecture
 
@@ -8,19 +8,19 @@ Dependency rule: `adapter → usecase → domain`. The core never imports HTTP, 
 
 | Path | Role |
 |---|---|
-| `internal/domain/` | Pure rules and errors (`File`, `UploadPolicy`, `NewKey`, `ValidateKey`; `FileRecord` + status lifecycle in `record.go`). No I/O. |
-| `internal/usecase/` | Use cases (`Files`) + ports in `ports.go` (`FileStorage`, `FileRepository`, `IDGenerator`). Ports live with their consumer. |
-| `internal/usecase/multipart.go` | Multipart flow: start, part URLs, list, complete (validates parts 1..N, size, content), abort. Clients PUT parts straight to the storage. |
+| `internal/domain/` | Pure rules and errors (`File`, `UploadPolicy`, `NewKey`; `record.go`: `FileRecord`, status lifecycle, `ValidateID`, `SanitizeName`; `pagination.go`: keyset `Cursor`). No I/O. |
+| `internal/usecase/` | Use cases (`Files`) + ports in `ports.go` (`FileStorage`, `FileRepository`, `IDGenerator`). Ports live with their consumer. Dual write, row first: `pending` row → object → `ready`; only `ready` files are visible; delete is soft (`deleted`, then the object is removed). |
+| `internal/usecase/multipart.go` | Multipart flow by public ID: start (`pending` → `uploading` with the storage upload ID in the row), part URLs, list, complete (validates parts 1..N, size, content; `uploading` → `ready`, idempotent), abort (`uploading` → `failed`). Clients PUT parts straight to the storage. |
 | `internal/adapter/httpapi/` | Inbound HTTP: routes in `NewRouter`, domain error → status in `statusFor`. |
 | `internal/adapter/storage/s3store/` | Outbound S3 (AWS SDK v2). |
 | `internal/adapter/storage/memory/` | In-memory `FileStorage`, used as the test fake. |
 | `internal/ratelimit/` | Rate limit policy, sliding window math (`Evaluate`) and the `Limiter` port; contract suite in `ratelimittest`. |
 | `internal/adapter/ratelimit/` | `memlimit` (per instance) and `redislimit` (atomic Lua script, Redis time). The HTTP middleware fails open on limiter errors. |
-| `internal/adapter/metadata/` | `FileRepository`: `memmeta` (fake) and `pgmeta` (Postgres, pgx). Status changes are compare-and-set; timestamps come from an injected clock. `pgmeta.Migrate` applies `migrations/*.sql` (embedded) under an advisory lock. Not wired into the API yet. |
+| `internal/adapter/metadata/` | `FileRepository`: `memmeta` (fake) and `pgmeta` (Postgres, pgx). Status changes are compare-and-set; timestamps come from an injected clock. `pgmeta.Migrate` applies `migrations/*.sql` (embedded) under an advisory lock. Picked by `METADATA_DRIVER` in `newMetadata`. |
 | `internal/metadatatest/` | Contract suite every `FileRepository` must pass (memory and Postgres). |
 | `internal/storagetest/` | Contract suites every storage must pass, memory and S3: `Run` (FileStorage) and `RunMultipart` (MultipartStorage, parts sent via real presigned PUTs on S3). |
 | `api/` | `openapi.yaml` (the API contract) + `docs.html`, embedded with `go:embed`. |
-| `cmd/api/main.go` | Composition root: the only place that wires layers together. `newStorage` picks the adapter from `STORAGE_DRIVER` (`s3` or `memory`). |
+| `cmd/api/main.go` | Composition root: the only place that wires layers together. `newStorage` picks the adapter from `STORAGE_DRIVER` (`s3` or `memory`), `newMetadata` from `METADATA_DRIVER` (`postgres`, which migrates on start, or `memory`; defaults to `memory` only with memory storage). |
 | `cmd/uploader/` + `client/` | Multipart client: `client.Uploader` splits, sends in parallel, retries, resumes; the CLI adds flags, progress and `<file>.upload.json`. Tests use `internal/apitest` (real API + fake storage that injects part failures). |
 
 ## Commands
@@ -38,6 +38,7 @@ Run `make lint test` before finishing any change; run `make test-integration` wh
 
 - **TDD:** write the failing test first, then the minimal code, then refactor. Table-driven tests.
 - **English only** in code, comments, tests, error messages, scripts and docs.
+- **Clients only see the public `id`:** storage keys and upload IDs never appear in the API.
 - **OpenAPI is the contract:** any change to a route, status code or JSON shape updates `api/openapi.yaml` in the same change. HTTP tests validate every response against it (`contract_test.go`); use `doRaw` only for routes intentionally left out of the spec.
 - **New storage behavior** goes into `internal/storagetest` first, so both memory and S3 must satisfy it. Same for metadata: `internal/metadatatest` first.
 - **Schema changes** are new files in `pgmeta/migrations/` (`NNNN_description.sql`); never edit an applied migration.

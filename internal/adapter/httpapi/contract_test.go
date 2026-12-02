@@ -16,7 +16,6 @@ import (
 	"github.com/getkin/kin-openapi/routers/gorillamux"
 
 	"github.com/ViniciusNoma/go-s3-upload-api/api"
-	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/storage/memory"
 )
 
 // The OpenAPI spec is the API contract. Every response produced by the
@@ -92,12 +91,12 @@ func TestSpec_IsValid(t *testing.T) {
 // route that falls through to the mux's plain-text 404/405 fails here.
 func TestSpec_EveryDocumentedOperationIsImplemented(t *testing.T) {
 	doc, _ := loadSpec(t)
-	h := newServer(t, memory.New())
+	h := newServer(t)
 
 	for path, item := range doc.Paths.Map() {
 		for method := range item.Operations() {
 			t.Run(method+" "+path, func(t *testing.T) {
-				url := strings.ReplaceAll(path, "{key}", "missing.txt")
+				url := strings.ReplaceAll(path, "{id}", unknownID)
 				rec := do(t, h, httptest.NewRequest(method, url, nil))
 				if !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") && rec.Code >= 400 {
 					t.Fatalf("documented route is not implemented: status %d, body %q", rec.Code, rec.Body)
@@ -108,7 +107,7 @@ func TestSpec_EveryDocumentedOperationIsImplemented(t *testing.T) {
 }
 
 func TestDocs_ServesSpec(t *testing.T) {
-	rec := doRaw(t, newServer(t, memory.New()), httptest.NewRequest(http.MethodGet, "/openapi.yaml", nil))
+	rec := doRaw(t, newServer(t), httptest.NewRequest(http.MethodGet, "/openapi.yaml", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
@@ -122,7 +121,7 @@ func TestDocs_ServesSpec(t *testing.T) {
 }
 
 func TestDocs_ServesInteractiveUI(t *testing.T) {
-	rec := doRaw(t, newServer(t, memory.New()), httptest.NewRequest(http.MethodGet, "/docs", nil))
+	rec := doRaw(t, newServer(t), httptest.NewRequest(http.MethodGet, "/docs", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
