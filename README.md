@@ -169,11 +169,14 @@ Where to look for each concept in the code. A cross-project index lives on my [G
 | Concept | Where |
 |---|---|
 | Concurrency | `sync.RWMutex` in the [in-memory storage](internal/adapter/storage/memory/memory.go); every test runs with `-race`; multipart parts uploaded in any order or in parallel |
+| Optimistic concurrency | file status changes as a compare-and-set (`UPDATE … WHERE status = $from`); 20 concurrent moves, exactly one wins ([`pgmeta`](internal/adapter/metadata/pgmeta/pgmeta.go), [`metadatatest`](internal/metadatatest/contract.go)) |
+| State machine | file lifecycle `pending → uploading → ready → deleted` / `failed`, enforced in the domain ([`ValidateTransition`](internal/domain/record.go)) and by database `CHECK`s |
+| Keyset pagination | `(created_at, id) < cursor` on a matching index: constant cost per page ([`pgmeta.List`](internal/adapter/metadata/pgmeta/pgmeta.go)) |
 | Idempotency | retry-safe multipart completion ([`alreadyCompleted`](internal/usecase/multipart.go)) |
 | Data integrity | parts must be exactly `1..N` ([`ValidateCompleteParts`](internal/domain/multipart.go)); content checked after assembly ([`verifyContent`](internal/usecase/multipart.go)) |
 | Input security | content type sniffed from bytes ([`detectContentType`](internal/usecase/files.go)); server-generated keys ([`NewKey`](internal/domain/file.go)); `MaxBytesReader` and strict JSON |
 | Hexagonal architecture | ports owned by the use cases ([`ports.go`](internal/usecase/ports.go)); adapter chosen in the [composition root](cmd/api/main.go) |
-| Contract testing | one suite for fake and real storage ([`storagetest`](internal/storagetest)); responses validated against OpenAPI ([`contract_test.go`](internal/adapter/httpapi/contract_test.go)) |
+| Contract testing | one suite for fake and real storage ([`storagetest`](internal/storagetest)) and metadata ([`metadatatest`](internal/metadatatest)); responses validated against OpenAPI ([`contract_test.go`](internal/adapter/httpapi/contract_test.go)) |
 | Error translation | storage errors mapped to domain errors ([`mapErr`](internal/adapter/storage/s3store/s3.go)); domain errors to HTTP status ([`statusFor`](internal/adapter/httpapi/handler.go)) |
 
 ## Architecture
@@ -208,14 +211,17 @@ cmd/api/              composition root: loads config, wires everything, graceful
 cmd/uploader/         CLI client for multipart uploads (flags, progress, state file)
 client/               Go client for the API: Client (endpoints) and Uploader (split, parallel, retry, resume)
 internal/
-  domain/             pure rules: size/type validation, key generation and validation
-  usecase/            use cases + ports (FileStorage, IDGenerator)
+  domain/             pure rules: size/type validation, keys, file status lifecycle
+  usecase/            use cases + ports (FileStorage, FileRepository, IDGenerator)
   adapter/
     httpapi/          inbound HTTP: routing, multipart, domain error → status code
     storage/s3store/  outbound S3 (AWS SDK v2)
     storage/memory/   outbound in-memory (used in tests)
+    metadata/pgmeta/  outbound Postgres metadata (pgx, embedded SQL migrations)
+    metadata/memmeta/ outbound in-memory metadata (used in tests)
     idgen/            random 128-bit IDs
   storagetest/        contract suites shared by every storage implementation (simple + multipart)
+  metadatatest/       contract suite shared by every metadata repository
   config/             environment variables
 ```
 
@@ -233,13 +239,14 @@ Built inside-out, always in red → green → refactor cycles:
 | `usecase` | unit with in-memory storage and fixed IDs | none |
 | `httpapi` | `httptest`, every response validated against `openapi.yaml` | none |
 | `memory` + `s3store` | shared **contract suite** | real S3 via [testcontainers-go](https://golang.testcontainers.org/) |
+| `memmeta` + `pgmeta` | shared **contract suite** + migrations | real Postgres via testcontainers |
 | system | e2e smoke test (`scripts/smoke.sh`) | `docker compose` |
 
-**Contract testing:** `internal/storagetest` defines the expected behavior of any `FileStorage`. The same suite runs against the in-memory fake and against real S3, which proves the fake used in fast tests behaves like S3, i.e. the mocks don't lie.
+**Contract testing:** `internal/storagetest` defines the expected behavior of any `FileStorage`. The same suite runs against the in-memory fake and against real S3, which proves the fake used in fast tests behaves like S3, i.e. the mocks don't lie. `internal/metadatatest` does the same for `FileRepository` (in memory vs Postgres), with a manual clock so timestamps and their order are deterministic.
 
 ```bash
 make test              # unit tests (~1s, no Docker)
-make test-integration  # + contract suite against real S3 in a container
+make test-integration  # + contract suites against real S3, Redis and Postgres in containers
 make up && make smoke  # e2e against the compose stack
 ```
 
@@ -287,4 +294,4 @@ Without `S3_ENDPOINT` and static keys, the SDK uses the default credentials (`~/
 
 ## Stack
 
-Go 1.27 (stdlib `net/http` with native routing and `log/slog`), AWS SDK for Go v2, Redis (go-redis, Lua), OpenAPI 3 + kin-openapi + Scalar, testcontainers-go, multi-stage Docker + distroless, GitHub Actions.
+Go 1.27 (stdlib `net/http` with native routing and `log/slog`), AWS SDK for Go v2, Postgres (pgx), Redis (go-redis, Lua), OpenAPI 3 + kin-openapi + Scalar, testcontainers-go, multi-stage Docker + distroless, GitHub Actions.
