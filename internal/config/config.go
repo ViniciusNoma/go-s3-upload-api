@@ -33,6 +33,26 @@ type Config struct {
 
 	MultipartMaxBytes       int64 // limit for files assembled from parts
 	MultipartAbortAfterDays int32 // lifecycle: discard unfinished uploads after N days
+
+	RateLimitDriver string        // off | memory | redis
+	RedisURL        string        // required when RateLimitDriver is redis
+	RateLimitWindow time.Duration // window shared by every route policy
+	RateLimits      RateLimits    // requests per window, per route
+}
+
+// Rate limit drivers selectable via RATE_LIMIT_DRIVER.
+const (
+	RateLimitOff    = "off"
+	RateLimitMemory = "memory" // per instance; fine for one instance and local runs
+	RateLimitRedis  = "redis"  // shared by every instance
+)
+
+// RateLimits holds the requests allowed per window on each limited route.
+type RateLimits struct {
+	Upload         int // POST /files
+	StartMultipart int // POST /uploads
+	PartURLs       int // POST /uploads/{key}/parts/urls
+	DownloadURL    int // GET /files/{key}/url
 }
 
 func Load() (Config, error) {
@@ -76,6 +96,10 @@ func Load() (Config, error) {
 		return cfg, fmt.Errorf("invalid PRESIGN_TTL (e.g. 15m, 1h)")
 	}
 
+	if err := loadRateLimit(&cfg); err != nil {
+		return cfg, err
+	}
+
 	switch cfg.StorageDriver {
 	case DriverS3:
 		if cfg.S3Bucket == "" {
@@ -106,4 +130,44 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+func loadRateLimit(cfg *Config) error {
+	cfg.RateLimitDriver = strings.ToLower(strings.TrimSpace(getEnv("RATE_LIMIT_DRIVER", RateLimitMemory)))
+	cfg.RedisURL = os.Getenv("REDIS_URL")
+
+	switch cfg.RateLimitDriver {
+	case RateLimitOff, RateLimitMemory:
+	case RateLimitRedis:
+		if cfg.RedisURL == "" {
+			return fmt.Errorf("REDIS_URL is required when RATE_LIMIT_DRIVER=redis")
+		}
+	default:
+		return fmt.Errorf("invalid RATE_LIMIT_DRIVER %q (use %q, %q or %q)", cfg.RateLimitDriver, RateLimitOff, RateLimitMemory, RateLimitRedis)
+	}
+
+	window, err := time.ParseDuration(getEnv("RATE_LIMIT_WINDOW", "1m"))
+	if err != nil || window < time.Millisecond {
+		return fmt.Errorf("invalid RATE_LIMIT_WINDOW (e.g. 1m, 10s)")
+	}
+	cfg.RateLimitWindow = window
+
+	limits := []struct {
+		env  string
+		def  string
+		dest *int
+	}{
+		{"RATE_LIMIT_UPLOAD", "30", &cfg.RateLimits.Upload},
+		{"RATE_LIMIT_START_MULTIPART", "10", &cfg.RateLimits.StartMultipart},
+		{"RATE_LIMIT_PART_URLS", "60", &cfg.RateLimits.PartURLs},
+		{"RATE_LIMIT_DOWNLOAD_URL", "120", &cfg.RateLimits.DownloadURL},
+	}
+	for _, l := range limits {
+		n, err := strconv.Atoi(getEnv(l.env, l.def))
+		if err != nil || n < 1 {
+			return fmt.Errorf("invalid %s: must be a positive integer", l.env)
+		}
+		*l.dest = n
+	}
+	return nil
 }

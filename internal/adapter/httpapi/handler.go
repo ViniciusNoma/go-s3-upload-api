@@ -38,24 +38,25 @@ type handler struct {
 	uploads  UploadService
 	log      *slog.Logger
 	maxBytes int64
+	rl       RateLimit
 }
 
-func NewRouter(svc FileService, uploads UploadService, log *slog.Logger, maxUploadBytes int64) http.Handler {
-	h := &handler{svc: svc, uploads: uploads, log: log, maxBytes: maxUploadBytes}
+func NewRouter(svc FileService, uploads UploadService, log *slog.Logger, maxUploadBytes int64, rl RateLimit) http.Handler {
+	h := &handler{svc: svc, uploads: uploads, log: log, maxBytes: maxUploadBytes, rl: rl}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.health)
 	mux.HandleFunc("GET /openapi.yaml", serveStatic("application/yaml", api.Spec))
 	mux.HandleFunc("GET /docs", serveStatic("text/html; charset=utf-8", api.DocsPage))
-	mux.HandleFunc("POST /files", h.upload)
+	mux.Handle("POST /files", h.limited(RouteUpload, h.upload))
 	mux.HandleFunc("GET /files", h.list)
 	mux.HandleFunc("GET /files/{key}", h.download)
-	mux.HandleFunc("GET /files/{key}/url", h.downloadURL)
+	mux.Handle("GET /files/{key}/url", h.limited(RouteDownloadURL, h.downloadURL))
 	mux.HandleFunc("DELETE /files/{key}", h.delete)
 
 	// Multipart uploads: clients send parts straight to the storage.
-	mux.HandleFunc("POST /uploads", h.startUpload)
-	mux.HandleFunc("POST /uploads/{key}/parts/urls", h.partURLs)
+	mux.Handle("POST /uploads", h.limited(RouteStartMultipart, h.startUpload))
+	mux.Handle("POST /uploads/{key}/parts/urls", h.limited(RoutePartURLs, h.partURLs))
 	mux.HandleFunc("GET /uploads/{key}/parts", h.listParts)
 	mux.HandleFunc("POST /uploads/{key}/complete", h.completeUpload)
 	mux.HandleFunc("DELETE /uploads/{key}", h.abortUpload)

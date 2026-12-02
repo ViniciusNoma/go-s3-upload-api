@@ -92,6 +92,8 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: content type not allowed
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
     get:
@@ -224,6 +226,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -267,6 +271,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -329,6 +335,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/UploadNotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -529,6 +537,34 @@ components:
           type: string
 
   responses:
+    TooManyRequests:
+      description: |
+        Rate limit exceeded for this client (by IP) on this route. Wait `Retry-After`
+        seconds. Limited routes also send the `RateLimit-*` headers on every response.
+      headers:
+        Retry-After:
+          description: Seconds until a request fits again.
+          schema:
+            type: integer
+            minimum: 1
+        RateLimit-Limit:
+          description: Requests allowed per window on this route.
+          schema:
+            type: integer
+        RateLimit-Remaining:
+          description: Requests left in the current window.
+          schema:
+            type: integer
+        RateLimit-Reset:
+          description: Seconds until the quota resets.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: rate limit exceeded
     UploadNotFound:
       description: The multipart upload does not exist (unknown, completed or aborted).
       content:
