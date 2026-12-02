@@ -3,9 +3,11 @@
 package pgmeta
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,7 +22,7 @@ import (
 const uniqueViolation = "23505"
 
 const columns = `id, object_key, original_name, content_type, size, status,
-	COALESCE(upload_id, ''), created_at, updated_at, deleted_at`
+	COALESCE(upload_id, ''), created_at, updated_at, deleted_at, purged_at`
 
 type Repository struct {
 	pool *pgxpool.Pool
@@ -83,7 +85,8 @@ func (r *Repository) Transition(ctx context.Context, c usecase.StatusChange) (do
 			upload_id  = COALESCE(NULLIF($4, ''), upload_id),
 			size       = CASE WHEN $5::bigint > 0 THEN $5 ELSE size END,
 			updated_at = $6,
-			deleted_at = CASE WHEN $3 = $7 THEN $6 ELSE deleted_at END
+			deleted_at = CASE WHEN $3 = $7 THEN $6 ELSE deleted_at END,
+			claimed_until = NULL
 		WHERE id = $1 AND status = $2
 		RETURNING `+columns,
 		c.ID, c.From, c.To, c.UploadID, c.Size, r.timestamp(), domain.StatusDeleted)
@@ -144,17 +147,71 @@ func (r *Repository) List(ctx context.Context, opts usecase.RecordListOptions) (
 	return page, nil
 }
 
+// ClaimStale picks the rows with FOR UPDATE SKIP LOCKED and stamps a lease
+// on them in the same statement. SKIP LOCKED makes concurrent claimers take
+// disjoint rows instead of waiting on each other; the lease (claimed_until)
+// keeps them reserved after the transaction ends, while the reconciler talks
+// to the storage without holding any database lock.
+func (r *Repository) ClaimStale(ctx context.Context, opts usecase.ClaimOptions) ([]domain.FileRecord, error) {
+	now := r.timestamp()
+	rows, err := r.pool.Query(ctx, `
+		WITH picked AS (
+			SELECT id AS picked_id FROM files
+			WHERE (status IN ('pending', 'uploading')
+			       OR (status IN ('failed', 'deleted') AND purged_at IS NULL))
+			  AND updated_at <= $1
+			  AND (claimed_until IS NULL OR claimed_until <= $2)
+			ORDER BY updated_at, id
+			LIMIT $3
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE files SET claimed_until = $4
+		FROM picked WHERE files.id = picked.picked_id
+		RETURNING `+columns,
+		now.Add(-opts.StaleAfter), now, opts.Limit, now.Add(opts.Lease))
+	if err != nil {
+		return nil, fmt.Errorf("claim stale files: %w", err)
+	}
+	recs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.FileRecord, error) {
+		return scanRecord(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim stale files: %w", err)
+	}
+	// RETURNING has no guaranteed order.
+	slices.SortFunc(recs, func(a, b domain.FileRecord) int {
+		return cmp.Or(a.UpdatedAt.Compare(b.UpdatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	return recs, nil
+}
+
+func (r *Repository) MarkPurged(ctx context.Context, id string) error {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE files SET purged_at = COALESCE(purged_at, $2), claimed_until = NULL
+		WHERE id = $1 AND status IN ('failed', 'deleted')`, id, r.timestamp())
+	if err != nil {
+		return fmt.Errorf("mark file %s purged: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return r.whyNotUpdated(ctx, id)
+	}
+	return nil
+}
+
 func scanRecord(row pgx.Row) (domain.FileRecord, error) {
 	var rec domain.FileRecord
-	var deletedAt *time.Time
+	var deletedAt, purgedAt *time.Time
 	err := row.Scan(&rec.ID, &rec.Key, &rec.OriginalName, &rec.ContentType, &rec.Size,
-		&rec.Status, &rec.UploadID, &rec.CreatedAt, &rec.UpdatedAt, &deletedAt)
+		&rec.Status, &rec.UploadID, &rec.CreatedAt, &rec.UpdatedAt, &deletedAt, &purgedAt)
 	if err != nil {
 		return domain.FileRecord{}, err
 	}
 	rec.CreatedAt, rec.UpdatedAt = rec.CreatedAt.UTC(), rec.UpdatedAt.UTC()
 	if deletedAt != nil {
 		rec.DeletedAt = deletedAt.UTC()
+	}
+	if purgedAt != nil {
+		rec.PurgedAt = purgedAt.UTC()
 	}
 	return rec, nil
 }
