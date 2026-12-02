@@ -30,6 +30,18 @@ func runCLI(t *testing.T, args ...string) (code int, stdout, stderr string) {
 	return code, out.String(), errOut.String()
 }
 
+// uploadedID reads the file ID from the URL the CLI prints on its last line.
+func uploadedID(t *testing.T, stdout string) string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	url := lines[len(lines)-1]
+	id := url[strings.LastIndex(url, "/")+1:]
+	if len(id) != 32 {
+		t.Fatalf("no file URL in stdout %q", stdout)
+	}
+	return id
+}
+
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
@@ -50,8 +62,7 @@ func TestRun_UploadsTheFileAndRemovesTheStateFile(t *testing.T) {
 	if exists(path + ".upload.json") {
 		t.Fatal("state file should be removed after a successful upload")
 	}
-	key := strings.Fields(stdout)[1]
-	if !bytes.Equal(h.Download(t, key), data) {
+	if !bytes.Equal(h.Download(t, uploadedID(t, stdout)), data) {
 		t.Fatal("uploaded file differs from the original")
 	}
 }
@@ -89,8 +100,7 @@ func TestRun_AnInterruptedUploadResumesOnTheNextRun(t *testing.T) {
 	if exists(path + ".upload.json") {
 		t.Fatal("state file should be removed once the upload completes")
 	}
-	key := strings.Fields(stdout)[1]
-	if !bytes.Equal(h.Download(t, key), data) {
+	if !bytes.Equal(h.Download(t, uploadedID(t, stdout)), data) {
 		t.Fatal("resumed file differs from the original")
 	}
 }
@@ -120,7 +130,7 @@ func TestRun_UsageErrors(t *testing.T) {
 func TestRun_AStateFileForAnotherFileIsRefused(t *testing.T) {
 	h := apitest.New(t, apitest.Options{})
 	path := writeTemp(t, apitest.PDFFile(12*mib))
-	if err := os.WriteFile(path+".upload.json", []byte(`{"key":"x.pdf","uploadId":"y","size":1,"partSize":5242880,"partCount":1}`), 0o600); err != nil {
+	if err := os.WriteFile(path+".upload.json", []byte(`{"id":"0123456789abcdef0123456789abcdef","size":1,"partSize":5242880,"partCount":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

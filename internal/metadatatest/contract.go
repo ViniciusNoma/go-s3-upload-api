@@ -250,7 +250,7 @@ func Run(t *testing.T, newRepo Factory) {
 		}
 
 		var got []domain.FileRecord
-		var after *usecase.RecordCursor
+		var after *domain.Cursor
 		for page := 1; ; page++ {
 			p, err := r.List(ctx, usecase.RecordListOptions{Status: domain.StatusReady, After: after, Limit: 2})
 			if err != nil {
@@ -264,7 +264,7 @@ func Run(t *testing.T, newRepo Factory) {
 				t.Fatal("too many pages")
 			}
 			last := p.Records[len(p.Records)-1]
-			after = &usecase.RecordCursor{CreatedAt: last.CreatedAt, ID: last.ID}
+			after = &domain.Cursor{CreatedAt: last.CreatedAt, ID: last.ID}
 		}
 
 		if len(got) != len(ready) {
@@ -284,7 +284,7 @@ func Run(t *testing.T, newRepo Factory) {
 		}
 
 		var got []string
-		var after *usecase.RecordCursor
+		var after *domain.Cursor
 		for {
 			p, err := r.List(ctx, usecase.RecordListOptions{Status: domain.StatusPending, After: after, Limit: 3})
 			if err != nil {
@@ -297,7 +297,7 @@ func Run(t *testing.T, newRepo Factory) {
 				break
 			}
 			last := p.Records[len(p.Records)-1]
-			after = &usecase.RecordCursor{CreatedAt: last.CreatedAt, ID: last.ID}
+			after = &domain.Cursor{CreatedAt: last.CreatedAt, ID: last.ID}
 		}
 
 		want := []string{ids[3], ids[2], ids[1], ids[0]} // IDs grow, so descending

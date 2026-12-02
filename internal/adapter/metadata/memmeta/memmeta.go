@@ -112,7 +112,7 @@ func (r *Repository) List(_ context.Context, opts usecase.RecordListOptions) (us
 
 // afterCursor reports whether rec comes after the cursor in newest-first order,
 // i.e. (CreatedAt, ID) < (cursor.CreatedAt, cursor.ID).
-func afterCursor(rec domain.FileRecord, c usecase.RecordCursor) bool {
+func afterCursor(rec domain.FileRecord, c domain.Cursor) bool {
 	if !rec.CreatedAt.Equal(c.CreatedAt) {
 		return rec.CreatedAt.Before(c.CreatedAt)
 	}

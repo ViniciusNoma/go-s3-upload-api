@@ -3,8 +3,12 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Status is where a file is in its lifecycle. The metadata row is written
@@ -86,4 +90,49 @@ type FileRecord struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	DeletedAt    time.Time // zero unless Status is StatusDeleted
+}
+
+// ErrInvalidID means a public file ID is malformed.
+var ErrInvalidID = errors.New("invalid file id")
+
+// validID matches the IDs idgen produces: 128 random bits as lowercase hex.
+var validID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// ValidateID checks a public file ID before it reaches any query.
+func ValidateID(id string) error {
+	if !validID.MatchString(id) {
+		return ErrInvalidID
+	}
+	return nil
+}
+
+// MaxNameBytes caps the stored original name (the usual file system limit).
+const MaxNameBytes = 255
+
+// SanitizeName turns the file name a client sent into something safe to store
+// and echo back (JSON, Content-Disposition): the base name only, valid UTF-8,
+// no control characters or double quotes, at most MaxNameBytes. It is only
+// ever displayed; object keys are built from the server ID, never from it.
+// Names that end up empty or are "." / ".." become "".
+func SanitizeName(name string) string {
+	name = strings.ToValidUTF8(name, "\uFFFD")
+	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+		name = name[i+1:]
+	}
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '"' {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.TrimSpace(name)
+	for len(name) > MaxNameBytes {
+		_, size := utf8.DecodeLastRuneInString(name)
+		name = name[:len(name)-size]
+	}
+	name = strings.TrimSpace(name)
+	if name == "." || name == ".." {
+		return ""
+	}
+	return name
 }

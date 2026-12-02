@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/httpapi"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/metadata/memmeta"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/ratelimit/memlimit"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/storage/memory"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/config"
@@ -28,6 +30,52 @@ func TestNewStorage_Memory(t *testing.T) {
 func TestNewStorage_UnknownDriver(t *testing.T) {
 	if _, err := newStorage(context.Background(), config.Config{StorageDriver: "ftp"}, discardLogger); err == nil {
 		t.Fatal("expected an error for an unknown driver")
+	}
+}
+
+func TestNewMetadata_Memory(t *testing.T) {
+	repo, closeFn, err := newMetadata(context.Background(), config.Config{MetadataDriver: config.MetadataMemory}, discardLogger)
+	if err != nil {
+		t.Fatalf("newMetadata: %v", err)
+	}
+	defer closeFn()
+	if _, ok := repo.(*memmeta.Repository); !ok {
+		t.Fatalf("repo = %T, want *memmeta.Repository", repo)
+	}
+}
+
+func TestNewMetadata_UnknownDriver(t *testing.T) {
+	if _, _, err := newMetadata(context.Background(), config.Config{MetadataDriver: "mysql"}, discardLogger); err == nil {
+		t.Fatal("expected an error for an unknown driver")
+	}
+}
+
+func TestNewMetadata_InvalidDatabaseURLFailsFast(t *testing.T) {
+	_, _, err := newMetadata(context.Background(),
+		config.Config{MetadataDriver: config.MetadataPostgres, DatabaseURL: "not a url ::"}, discardLogger)
+	if err == nil {
+		t.Fatal("expected an error for an invalid DATABASE_URL")
+	}
+}
+
+func TestRetry_StopsOnSuccessAndOnCancel(t *testing.T) {
+	calls := 0
+	err := retry(context.Background(), discardLogger, "dep", func(context.Context) error {
+		calls++
+		if calls < 2 {
+			return errors.New("not yet")
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("err = %v after %d calls, want nil after 2", err, calls)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = retry(ctx, discardLogger, "dep", func(context.Context) error { return errors.New("down") })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
 

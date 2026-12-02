@@ -10,6 +10,7 @@ import (
 
 func TestLoad_Defaults(t *testing.T) {
 	t.Setenv("S3_BUCKET", "uploads")
+	t.Setenv("DATABASE_URL", "postgres://localhost/files")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -51,6 +52,7 @@ func TestLoad_DriverIsCaseInsensitive(t *testing.T) {
 
 func TestLoad_FromEnv(t *testing.T) {
 	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("DATABASE_URL", "postgres://localhost/files")
 	t.Setenv("S3_ENDPOINT", "http://rustfs:9000")
 	t.Setenv("S3_USE_PATH_STYLE", "true")
 	t.Setenv("MAX_UPLOAD_MB", "5")
@@ -96,6 +98,7 @@ func TestLoad_Invalid(t *testing.T) {
 
 func TestLoad_MultipartDefaults(t *testing.T) {
 	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("DATABASE_URL", "postgres://localhost/files")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -111,6 +114,7 @@ func TestLoad_MultipartDefaults(t *testing.T) {
 
 func TestLoad_MultipartFromEnv(t *testing.T) {
 	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("DATABASE_URL", "postgres://localhost/files")
 	t.Setenv("MULTIPART_MAX_MB", "100")
 	t.Setenv("MULTIPART_ABORT_AFTER_DAYS", "3")
 
@@ -132,6 +136,7 @@ func TestLoad_MultipartInvalid(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("S3_BUCKET", "b")
+			t.Setenv("DATABASE_URL", "postgres://localhost/files")
 			for k, v := range env {
 				t.Setenv(k, v)
 			}
@@ -144,6 +149,7 @@ func TestLoad_MultipartInvalid(t *testing.T) {
 
 func TestLoad_RateLimitDefaults(t *testing.T) {
 	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("DATABASE_URL", "postgres://localhost/files")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -160,6 +166,7 @@ func TestLoad_RateLimitDefaults(t *testing.T) {
 
 func TestLoad_RateLimitFromEnv(t *testing.T) {
 	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("DATABASE_URL", "postgres://localhost/files")
 	t.Setenv("RATE_LIMIT_DRIVER", "redis")
 	t.Setenv("REDIS_URL", "redis://redis:6379")
 	t.Setenv("RATE_LIMIT_WINDOW", "10s")
@@ -192,6 +199,7 @@ func TestLoad_RateLimitInvalid(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("S3_BUCKET", "b")
+			t.Setenv("DATABASE_URL", "postgres://localhost/files")
 			for k, v := range env {
 				t.Setenv(k, v)
 			}
@@ -204,9 +212,71 @@ func TestLoad_RateLimitInvalid(t *testing.T) {
 
 func TestLoad_RateLimitOff(t *testing.T) {
 	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("DATABASE_URL", "postgres://localhost/files")
 	t.Setenv("RATE_LIMIT_DRIVER", "off")
 	cfg, err := config.Load()
 	if err != nil || cfg.RateLimitDriver != config.RateLimitOff {
 		t.Fatalf("Load = %q, %v", cfg.RateLimitDriver, err)
+	}
+}
+
+func TestLoad_MetadataDriverFollowsTheStorageDriver(t *testing.T) {
+	tests := map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"s3 storage keeps metadata in postgres": {
+			map[string]string{"S3_BUCKET": "b", "DATABASE_URL": "postgres://db/files"}, config.MetadataPostgres,
+		},
+		"memory storage keeps metadata in memory": {
+			map[string]string{"STORAGE_DRIVER": "memory"}, config.MetadataMemory,
+		},
+		"explicit driver wins": {
+			map[string]string{"STORAGE_DRIVER": "memory", "METADATA_DRIVER": " Postgres ", "DATABASE_URL": "postgres://db/files"}, config.MetadataPostgres,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := config.Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.MetadataDriver != tt.want {
+				t.Fatalf("MetadataDriver = %q, want %q", cfg.MetadataDriver, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoad_DatabaseURL(t *testing.T) {
+	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("DATABASE_URL", "postgres://api:secret@db:5432/files?sslmode=disable")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.DatabaseURL != "postgres://api:secret@db:5432/files?sslmode=disable" {
+		t.Fatalf("DatabaseURL = %q", cfg.DatabaseURL)
+	}
+}
+
+func TestLoad_MetadataInvalid(t *testing.T) {
+	tests := map[string]map[string]string{
+		"postgres without DATABASE_URL": {"S3_BUCKET": "b", "DATABASE_URL": ""},
+		"unknown metadata driver":       {"STORAGE_DRIVER": "memory", "METADATA_DRIVER": "mysql"},
+	}
+	for name, env := range tests {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := config.Load(); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
 	}
 }

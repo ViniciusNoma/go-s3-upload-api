@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/httpapi"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/metadata/memmeta"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/ratelimit/memlimit"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/storage/memory"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/domain"
@@ -30,11 +31,13 @@ func (failingLimiter) Allow(context.Context, string, ratelimit.Policy) (ratelimi
 func newLimitedServer(t *testing.T, l ratelimit.Limiter, policies map[httpapi.Route]ratelimit.Policy, logs io.Writer) http.Handler {
 	t.Helper()
 	store := memory.New()
-	files := usecase.NewFiles(store, fixedID("abc123"), usecase.Options{
+	repo := memmeta.New(time.Now)
+	ids := &seqIDs{}
+	files := usecase.NewFiles(store, repo, ids, usecase.Options{
 		Policy:     domain.UploadPolicy{MaxBytes: maxBytes, AllowedContentTypes: []string{"text/plain"}},
 		PresignTTL: 10 * time.Minute,
 	})
-	uploads := usecase.NewMultipart(store, store, fixedID("abc123"), usecase.MultipartOptions{
+	uploads := usecase.NewMultipart(store, store, repo, ids, usecase.MultipartOptions{
 		Policy:     domain.UploadPolicy{MaxBytes: multipartMaxBytes, AllowedContentTypes: []string{"text/plain"}},
 		PresignTTL: 10 * time.Minute,
 	})
@@ -114,10 +117,10 @@ func TestRateLimit_AppliesToEveryLimitedRoute(t *testing.T) {
 			return jsonReq(t, http.MethodPost, "/uploads", map[string]string{"contentType": "text/plain"})
 		},
 		httpapi.RoutePartURLs: func(t *testing.T) *http.Request {
-			return jsonReq(t, http.MethodPost, "/uploads/abc123.txt/parts/urls", map[string]any{"uploadId": "x", "partNumbers": []int{1}})
+			return jsonReq(t, http.MethodPost, "/uploads/"+unknownID+"/parts/urls", map[string]any{"partNumbers": []int{1}})
 		},
 		httpapi.RouteDownloadURL: func(t *testing.T) *http.Request {
-			return httptest.NewRequest(http.MethodGet, "/files/abc123.txt/url", nil)
+			return httptest.NewRequest(http.MethodGet, "/files/"+unknownID+"/url", nil)
 		},
 	}
 	for route, req := range routes {

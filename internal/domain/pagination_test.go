@@ -3,7 +3,9 @@ package domain_test
 import (
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/domain"
 )
@@ -36,20 +38,22 @@ func TestPageSize(t *testing.T) {
 }
 
 func TestCursor_RoundTrip(t *testing.T) {
-	key := "3ec50658d24d9953662f78b15af7482c.pdf"
-
-	cursor := domain.EncodeCursor(key)
-	if cursor == key {
-		t.Fatal("cursor must be opaque, not the raw key")
+	want := domain.Cursor{
+		CreatedAt: time.Date(2026, 12, 2, 20, 4, 7, 123456000, time.UTC),
+		ID:        "3ec50658d24d9953662f78b15af7482c",
+	}
+	cursor := domain.EncodeCursor(want)
+	if strings.Contains(cursor, want.ID) {
+		t.Fatal("cursor must be opaque, not the raw ID")
 	}
 	got, err := domain.DecodeCursor(cursor)
-	if err != nil || got != key {
-		t.Fatalf("DecodeCursor(EncodeCursor(%q)) = %q, %v", key, got, err)
+	if err != nil || got == nil || !got.CreatedAt.Equal(want.CreatedAt) || got.ID != want.ID {
+		t.Fatalf("DecodeCursor(EncodeCursor(%+v)) = %+v, %v", want, got, err)
 	}
 }
 
 func TestCursor_IsURLSafe(t *testing.T) {
-	cursor := domain.EncodeCursor("a.b-c_d")
+	cursor := domain.EncodeCursor(domain.Cursor{CreatedAt: time.Now(), ID: strings.Repeat("f", 32)})
 	for _, r := range cursor {
 		if r == '+' || r == '/' || r == '=' {
 			t.Fatalf("cursor %q has a character that needs URL escaping", cursor)
@@ -59,17 +63,21 @@ func TestCursor_IsURLSafe(t *testing.T) {
 
 func TestDecodeCursor_Empty(t *testing.T) {
 	got, err := domain.DecodeCursor("")
-	if err != nil || got != "" {
-		t.Fatalf("empty cursor means first page: got %q, %v", got, err)
+	if err != nil || got != nil {
+		t.Fatalf("empty cursor means first page: got %+v, %v", got, err)
 	}
 }
 
 func TestDecodeCursor_Invalid(t *testing.T) {
-	enc := base64.RawURLEncoding.EncodeToString
+	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	id := strings.Repeat("a", 32)
 	tests := map[string]string{
-		"not base64":                 "%%%",
-		"decodes to an invalid key":  enc([]byte("../secret")),
-		"decodes to a key with path": enc([]byte("dir/file.png")),
+		"not base64":           "%%%",
+		"no separator":         enc("1764705847000000" + id),
+		"time is not a number": enc("yesterday:" + id),
+		"negative time":        enc("-1:" + id),
+		"invalid ID":           enc("1764705847000000:../secret"),
+		"uppercase ID":         enc("1764705847000000:" + strings.ToUpper(id)),
 	}
 	for name, cursor := range tests {
 		t.Run(name, func(t *testing.T) {

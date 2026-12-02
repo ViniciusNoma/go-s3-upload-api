@@ -8,13 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/storage/memory"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/domain"
 )
 
 type startedUpload struct {
-	Key           string `json:"key"`
-	UploadID      string `json:"uploadId"`
+	ID            string `json:"id"`
 	MinPartSize   int64  `json:"minPartSize"`
 	MaxPartNumber int    `json:"maxPartNumber"`
 	MaxSize       int64  `json:"maxSize"`
@@ -43,7 +41,7 @@ func pdfBytes(size int) []byte {
 
 func startUpload(t *testing.T, h http.Handler, contentType string) startedUpload {
 	t.Helper()
-	rec := do(t, h, jsonReq(t, http.MethodPost, "/uploads", map[string]string{"contentType": contentType}))
+	rec := do(t, h, jsonReq(t, http.MethodPost, "/uploads", map[string]string{"contentType": contentType, "name": "big.pdf"}))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("start: status = %d; body=%s", rec.Code, rec.Body)
 	}
@@ -52,24 +50,24 @@ func startUpload(t *testing.T, h http.Handler, contentType string) startedUpload
 
 func complete(t *testing.T, h http.Handler, up startedUpload, total int) *httptest.ResponseRecorder {
 	t.Helper()
-	return do(t, h, jsonReq(t, http.MethodPost, "/uploads/"+up.Key+"/complete",
-		map[string]any{"uploadId": up.UploadID, "totalParts": total}))
+	return do(t, h, jsonReq(t, http.MethodPost, "/uploads/"+up.ID+"/complete",
+		map[string]any{"totalParts": total}))
 }
 
 func TestMultipart_FullFlow(t *testing.T) {
-	store := memory.New()
-	h := newServer(t, store)
+	e := newEnv(t)
+	h := e.h
 
 	// 1. Start
-	up := startUpload(t, h, "application/pdf")
-	if up.Key != "abc123.pdf" || up.UploadID == "" || up.MinPartSize != domain.MinPartSize ||
+	up := startUpload(t, e.h, "application/pdf")
+	if up.ID != testID || up.MinPartSize != domain.MinPartSize ||
 		up.MaxPartNumber != domain.MaxPartNumber || up.MaxSize != multipartMaxBytes {
 		t.Fatalf("started = %+v", up)
 	}
 
 	// 2. Presigned URLs
-	rec := do(t, h, jsonReq(t, http.MethodPost, "/uploads/"+up.Key+"/parts/urls",
-		map[string]any{"uploadId": up.UploadID, "partNumbers": []int{1, 2}}))
+	rec := do(t, h, jsonReq(t, http.MethodPost, "/uploads/"+up.ID+"/parts/urls",
+		map[string]any{"partNumbers": []int{1, 2}}))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("urls: status = %d; body=%s", rec.Code, rec.Body)
 	}
@@ -86,15 +84,11 @@ func TestMultipart_FullFlow(t *testing.T) {
 
 	// 3. The client PUTs each part to its URL (in memory: a direct call).
 	first := pdfBytes(domain.MinPartSize)
-	if err := store.UploadPart(up.Key, up.UploadID, 1, first); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UploadPart(up.Key, up.UploadID, 2, []byte("tail")); err != nil {
-		t.Fatal(err)
-	}
+	e.putPart(t, up.ID, 1, first)
+	e.putPart(t, up.ID, 2, []byte("tail"))
 
 	// 4. List parts (resume support)
-	rec = do(t, h, httptest.NewRequest(http.MethodGet, "/uploads/"+up.Key+"/parts?uploadId="+up.UploadID, nil))
+	rec = do(t, h, httptest.NewRequest(http.MethodGet, "/uploads/"+up.ID+"/parts", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("parts: status = %d; body=%s", rec.Code, rec.Body)
 	}
@@ -108,30 +102,30 @@ func TestMultipart_FullFlow(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("complete: status = %d; body=%s", rec.Code, rec.Body)
 	}
-	if loc := rec.Header().Get("Location"); loc != "/files/"+up.Key {
+	if loc := rec.Header().Get("Location"); loc != "/files/"+up.ID {
 		t.Errorf("Location = %q", loc)
 	}
-	file := decode[domain.File](t, rec)
-	if file.Size != domain.MinPartSize+4 || file.ContentType != "application/pdf" {
+	file := decode[fileBody](t, rec)
+	if file.ID != up.ID || file.Name != "big.pdf" || file.Size != domain.MinPartSize+4 || file.ContentType != "application/pdf" {
 		t.Errorf("file = %+v", file)
 	}
 
 	// 6. The assembled file is a regular file now.
-	rec = do(t, h, httptest.NewRequest(http.MethodGet, "/files/"+up.Key, nil))
+	rec = do(t, h, httptest.NewRequest(http.MethodGet, "/files/"+up.ID, nil))
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), append(first, "tail"...)) {
 		t.Fatalf("download: status = %d, %d bytes", rec.Code, rec.Body.Len())
 	}
 }
 
 func TestMultipart_Abort(t *testing.T) {
-	h := newServer(t, memory.New())
+	h := newServer(t)
 	up := startUpload(t, h, "text/plain")
 
-	rec := do(t, h, httptest.NewRequest(http.MethodDelete, "/uploads/"+up.Key+"?uploadId="+up.UploadID, nil))
+	rec := do(t, h, httptest.NewRequest(http.MethodDelete, "/uploads/"+up.ID, nil))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("abort: status = %d; body=%s", rec.Code, rec.Body)
 	}
-	rec = do(t, h, httptest.NewRequest(http.MethodDelete, "/uploads/"+up.Key+"?uploadId="+up.UploadID, nil))
+	rec = do(t, h, httptest.NewRequest(http.MethodDelete, "/uploads/"+up.ID, nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("second abort: status = %d, want 404", rec.Code)
 	}
@@ -140,71 +134,83 @@ func TestMultipart_Abort(t *testing.T) {
 func TestMultipart_ErrorStatuses(t *testing.T) {
 	tests := []struct {
 		name       string
-		setup      func(t *testing.T, h http.Handler, store *memory.Storage) *http.Request
+		setup      func(t *testing.T, e env) *http.Request
 		wantStatus int
 	}{
-		{"start: malformed JSON", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
+		{"start: malformed JSON", func(t *testing.T, e env) *http.Request {
 			return jsonReq(t, http.MethodPost, "/uploads", "{not json")
 		}, http.StatusBadRequest},
-		{"start: unknown field", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
+		{"start: unknown field", func(t *testing.T, e env) *http.Request {
 			return jsonReq(t, http.MethodPost, "/uploads", `{"contentType":"text/plain","sizeInBytes":1}`)
 		}, http.StatusBadRequest},
-		{"start: disallowed type", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
+		{"start: disallowed type", func(t *testing.T, e env) *http.Request {
 			return jsonReq(t, http.MethodPost, "/uploads", map[string]string{"contentType": "text/html"})
 		}, http.StatusUnsupportedMediaType},
-		{"urls: invalid part number", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
-			up := startUpload(t, h, "text/plain")
-			return jsonReq(t, http.MethodPost, "/uploads/"+up.Key+"/parts/urls",
-				map[string]any{"uploadId": up.UploadID, "partNumbers": []int{0}})
+		{"urls: invalid part number", func(t *testing.T, e env) *http.Request {
+			up := startUpload(t, e.h, "text/plain")
+			return jsonReq(t, http.MethodPost, "/uploads/"+up.ID+"/parts/urls",
+				map[string]any{"partNumbers": []int{0}})
 		}, http.StatusBadRequest},
-		{"urls: unknown upload", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
-			return jsonReq(t, http.MethodPost, "/uploads/abc123.txt/parts/urls",
-				map[string]any{"uploadId": "unknown", "partNumbers": []int{1}})
+		{"urls: unknown upload", func(t *testing.T, e env) *http.Request {
+			return jsonReq(t, http.MethodPost, "/uploads/"+unknownID+"/parts/urls",
+				map[string]any{"partNumbers": []int{1}})
 		}, http.StatusNotFound},
-		{"parts: missing uploadId", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
+		{"urls: the old uploadId field is rejected", func(t *testing.T, e env) *http.Request {
+			up := startUpload(t, e.h, "text/plain")
+			return jsonReq(t, http.MethodPost, "/uploads/"+up.ID+"/parts/urls",
+				map[string]any{"uploadId": "x", "partNumbers": []int{1}})
+		}, http.StatusBadRequest},
+		{"parts: invalid id", func(t *testing.T, e env) *http.Request {
 			return httptest.NewRequest(http.MethodGet, "/uploads/abc123.txt/parts", nil)
 		}, http.StatusBadRequest},
-		{"complete: gap in parts", func(t *testing.T, h http.Handler, s *memory.Storage) *http.Request {
-			up := startUpload(t, h, "application/pdf")
-			s.UploadPart(up.Key, up.UploadID, 1, pdfBytes(domain.MinPartSize))
-			s.UploadPart(up.Key, up.UploadID, 3, []byte("tail"))
-			return jsonReq(t, http.MethodPost, "/uploads/"+up.Key+"/complete",
-				map[string]any{"uploadId": up.UploadID, "totalParts": 2})
-		}, http.StatusConflict},
-		{"complete: part too small", func(t *testing.T, h http.Handler, s *memory.Storage) *http.Request {
-			up := startUpload(t, h, "application/pdf")
-			s.UploadPart(up.Key, up.UploadID, 1, pdfBytes(1024))
-			s.UploadPart(up.Key, up.UploadID, 2, []byte("tail"))
-			return jsonReq(t, http.MethodPost, "/uploads/"+up.Key+"/complete",
-				map[string]any{"uploadId": up.UploadID, "totalParts": 2})
-		}, http.StatusConflict},
-		{"complete: content does not match declared type", func(t *testing.T, h http.Handler, s *memory.Storage) *http.Request {
-			up := startUpload(t, h, "image/png")
-			s.UploadPart(up.Key, up.UploadID, 1, pdfBytes(1024))
-			return jsonReq(t, http.MethodPost, "/uploads/"+up.Key+"/complete",
-				map[string]any{"uploadId": up.UploadID, "totalParts": 1})
-		}, http.StatusUnsupportedMediaType},
-		{"complete: assembled file too large", func(t *testing.T, h http.Handler, s *memory.Storage) *http.Request {
-			up := startUpload(t, h, "application/pdf")
-			s.UploadPart(up.Key, up.UploadID, 1, pdfBytes(domain.MinPartSize))
-			s.UploadPart(up.Key, up.UploadID, 2, bytes.Repeat([]byte("b"), 2<<20))
-			return jsonReq(t, http.MethodPost, "/uploads/"+up.Key+"/complete",
-				map[string]any{"uploadId": up.UploadID, "totalParts": 2})
-		}, http.StatusRequestEntityTooLarge},
-		{"complete: unknown upload", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
-			return jsonReq(t, http.MethodPost, "/uploads/abc123.txt/complete",
-				map[string]any{"uploadId": "unknown", "totalParts": 1})
+		{"parts: completed upload", func(t *testing.T, e env) *http.Request {
+			up := startUpload(t, e.h, "application/pdf")
+			e.putPart(t, up.ID, 1, pdfBytes(1024))
+			if rec := complete(t, e.h, up, 1); rec.Code != http.StatusCreated {
+				t.Fatalf("complete: %d", rec.Code)
+			}
+			return httptest.NewRequest(http.MethodGet, "/uploads/"+up.ID+"/parts", nil)
 		}, http.StatusNotFound},
-		{"complete: invalid key", func(t *testing.T, h http.Handler, _ *memory.Storage) *http.Request {
+		{"complete: gap in parts", func(t *testing.T, e env) *http.Request {
+			up := startUpload(t, e.h, "application/pdf")
+			e.putPart(t, up.ID, 1, pdfBytes(domain.MinPartSize))
+			e.putPart(t, up.ID, 3, []byte("tail"))
+			return jsonReq(t, http.MethodPost, "/uploads/"+up.ID+"/complete",
+				map[string]any{"totalParts": 2})
+		}, http.StatusConflict},
+		{"complete: part too small", func(t *testing.T, e env) *http.Request {
+			up := startUpload(t, e.h, "application/pdf")
+			e.putPart(t, up.ID, 1, pdfBytes(1024))
+			e.putPart(t, up.ID, 2, []byte("tail"))
+			return jsonReq(t, http.MethodPost, "/uploads/"+up.ID+"/complete",
+				map[string]any{"totalParts": 2})
+		}, http.StatusConflict},
+		{"complete: content does not match declared type", func(t *testing.T, e env) *http.Request {
+			up := startUpload(t, e.h, "image/png")
+			e.putPart(t, up.ID, 1, pdfBytes(1024))
+			return jsonReq(t, http.MethodPost, "/uploads/"+up.ID+"/complete",
+				map[string]any{"totalParts": 1})
+		}, http.StatusUnsupportedMediaType},
+		{"complete: assembled file too large", func(t *testing.T, e env) *http.Request {
+			up := startUpload(t, e.h, "application/pdf")
+			e.putPart(t, up.ID, 1, pdfBytes(domain.MinPartSize))
+			e.putPart(t, up.ID, 2, bytes.Repeat([]byte("b"), 2<<20))
+			return jsonReq(t, http.MethodPost, "/uploads/"+up.ID+"/complete",
+				map[string]any{"totalParts": 2})
+		}, http.StatusRequestEntityTooLarge},
+		{"complete: unknown upload", func(t *testing.T, e env) *http.Request {
+			return jsonReq(t, http.MethodPost, "/uploads/"+unknownID+"/complete",
+				map[string]any{"totalParts": 1})
+		}, http.StatusNotFound},
+		{"complete: invalid id", func(t *testing.T, e env) *http.Request {
 			return jsonReq(t, http.MethodPost, "/uploads/a..b/complete",
-				map[string]any{"uploadId": "x", "totalParts": 1})
+				map[string]any{"totalParts": 1})
 		}, http.StatusBadRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := memory.New()
-			h := newServer(t, store)
-			rec := do(t, h, tt.setup(t, h, store))
+			e := newEnv(t)
+			rec := do(t, e.h, tt.setup(t, e))
 			if rec.Code != tt.wantStatus {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.wantStatus, rec.Body)
 			}
@@ -216,7 +222,7 @@ func TestMultipart_ErrorStatuses(t *testing.T) {
 }
 
 func TestMultipart_StartWithSizeReturnsPartPlan(t *testing.T) {
-	h := newServer(t, memory.New())
+	h := newServer(t)
 
 	rec := do(t, h, jsonReq(t, http.MethodPost, "/uploads", map[string]any{"contentType": "application/pdf", "size": 5<<20 + 1}))
 	if rec.Code != http.StatusCreated {
@@ -238,7 +244,7 @@ func TestMultipart_StartRejectsDeclaredSizeErrors(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			rec := do(t, newServer(t, memory.New()), jsonReq(t, http.MethodPost, "/uploads",
+			rec := do(t, newServer(t), jsonReq(t, http.MethodPost, "/uploads",
 				map[string]any{"contentType": "application/pdf", "size": tt.size}))
 			if rec.Code != tt.want {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tt.want, rec.Body)

@@ -12,8 +12,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/httpapi"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/idgen"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/metadata/memmeta"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/metadata/pgmeta"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/ratelimit/memlimit"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/ratelimit/redislimit"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/storage/memory"
@@ -46,6 +50,11 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	repo, closeRepo, err := newMetadata(ctx, cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer closeRepo()
 	limiter, closeLimiter, err := newLimiter(ctx, cfg, logger)
 	if err != nil {
 		return err
@@ -53,19 +62,21 @@ func run(logger *slog.Logger) error {
 	defer closeLimiter()
 
 	// --- use cases ---
-	files := usecase.NewFiles(store, idgen.Random{}, usecase.Options{
+	files := usecase.NewFiles(store, repo, idgen.Random{}, usecase.Options{
 		Policy: domain.UploadPolicy{
 			MaxBytes:            cfg.MaxUploadBytes,
 			AllowedContentTypes: cfg.AllowedContentTypes,
 		},
 		PresignTTL: cfg.PresignTTL,
+		Log:        logger,
 	})
-	uploads := usecase.NewMultipart(store, store, idgen.Random{}, usecase.MultipartOptions{
+	uploads := usecase.NewMultipart(store, store, repo, idgen.Random{}, usecase.MultipartOptions{
 		Policy: domain.UploadPolicy{
 			MaxBytes:            cfg.MultipartMaxBytes,
 			AllowedContentTypes: cfg.AllowedContentTypes,
 		},
 		PresignTTL: cfg.PresignTTL,
+		Log:        logger,
 	})
 
 	// --- driving (inbound) adapter ---
@@ -81,7 +92,7 @@ func run(logger *slog.Logger) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "addr", srv.Addr, "storage", cfg.StorageDriver, "rate_limit", cfg.RateLimitDriver)
+		logger.Info("server listening", "addr", srv.Addr, "storage", cfg.StorageDriver, "metadata", cfg.MetadataDriver, "rate_limit", cfg.RateLimitDriver)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -129,7 +140,7 @@ func newStorage(ctx context.Context, cfg config.Config, logger *slog.Logger) (st
 		if err != nil {
 			return nil, err
 		}
-		if err := ensureBucketWithRetry(ctx, store, logger); err != nil {
+		if err := retry(ctx, logger, "storage", store.EnsureBucket); err != nil {
 			return nil, err
 		}
 		// Not fatal: some S3-compatible servers lack lifecycle support, and
@@ -144,14 +155,45 @@ func newStorage(ctx context.Context, cfg config.Config, logger *slog.Logger) (st
 	}
 }
 
-// Under compose the storage may take a few seconds to accept requests.
-func ensureBucketWithRetry(ctx context.Context, store *s3store.Storage, logger *slog.Logger) error {
+// newMetadata picks where file records live from METADATA_DRIVER. For
+// Postgres it connects, waits for the database and applies the embedded
+// migrations (safe with several instances starting at once).
+func newMetadata(ctx context.Context, cfg config.Config, logger *slog.Logger) (usecase.FileRepository, func(), error) {
+	noop := func() {}
+	switch cfg.MetadataDriver {
+	case config.MetadataMemory:
+		logger.Warn("using in-memory metadata: file records are lost on restart")
+		return memmeta.New(time.Now), noop, nil
+
+	case config.MetadataPostgres:
+		pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+		if err != nil {
+			return nil, noop, fmt.Errorf("postgres config: %w", err)
+		}
+		if err := retry(ctx, logger, "postgres", pool.Ping); err != nil {
+			pool.Close()
+			return nil, noop, fmt.Errorf("connect to postgres: %w", err)
+		}
+		if err := pgmeta.Migrate(ctx, pool); err != nil {
+			pool.Close()
+			return nil, noop, fmt.Errorf("migrate: %w", err)
+		}
+		return pgmeta.New(pool, time.Now), pool.Close, nil
+
+	default:
+		return nil, noop, fmt.Errorf("unknown metadata driver %q", cfg.MetadataDriver)
+	}
+}
+
+// retry gives a dependency a few seconds to come up: under compose the
+// storage and the database may not accept requests right away.
+func retry(ctx context.Context, logger *slog.Logger, what string, fn func(context.Context) error) error {
 	var err error
 	for attempt := 1; attempt <= 10; attempt++ {
-		if err = store.EnsureBucket(ctx); err == nil {
+		if err = fn(ctx); err == nil {
 			return nil
 		}
-		logger.Warn("storage not ready, retrying", "attempt", attempt, "err", err)
+		logger.Warn(what+" not ready, retrying", "attempt", attempt, "err", err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
