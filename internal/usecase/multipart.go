@@ -217,7 +217,8 @@ func (m *Multipart) Complete(ctx context.Context, id string, totalParts int) (do
 
 // Abort cancels the upload and discards its parts. The record is marked
 // failed first, so a Complete racing with it cannot turn it ready; if
-// discarding the parts then fails, the storage lifecycle rule removes them.
+// discarding the parts then fails, the record stays unpurged and the
+// reconciler (or the bucket lifecycle rule) removes them.
 func (m *Multipart) Abort(ctx context.Context, id string) error {
 	if err := domain.ValidateID(id); err != nil {
 		return err
@@ -233,7 +234,9 @@ func (m *Multipart) Abort(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("mark upload failed: %w", err)
 	}
-	m.abortQuietly(ctx, rec.Key, rec.UploadID)
+	if m.abortQuietly(ctx, rec.Key, rec.UploadID) {
+		markPurged(context.WithoutCancel(ctx), m.repo, m.log, id)
+	}
 	return nil
 }
 
@@ -284,10 +287,23 @@ func (m *Multipart) afterConflict(ctx context.Context, rec domain.FileRecord) (d
 	return domain.FileRecord{}, domain.ErrUploadNotFound
 }
 
-// verifyContent sniffs the head of the assembled object and deletes it when
-// the bytes do not match the content type declared on Start.
+// verifyContent checks the assembled object and deletes it when the bytes
+// do not match the content type declared on Start.
 func (m *Multipart) verifyContent(ctx context.Context, key string) (domain.File, error) {
-	body, file, err := m.files.Get(ctx, key)
+	file, err := checkContent(ctx, m.files, key)
+	if errors.Is(err, domain.ErrContentTypeMismatch) {
+		if derr := m.files.Delete(ctx, key); derr != nil {
+			return domain.File{}, fmt.Errorf("delete mismatched file: %w", derr)
+		}
+	}
+	return file, err
+}
+
+// checkContent sniffs the head of a stored object and reports
+// domain.ErrContentTypeMismatch when it does not match the content type the
+// object was stored with (the one declared when the upload started).
+func checkContent(ctx context.Context, files FileStorage, key string) (domain.File, error) {
+	body, file, err := files.Get(ctx, key)
 	if err != nil {
 		return domain.File{}, err
 	}
@@ -295,15 +311,12 @@ func (m *Multipart) verifyContent(ctx context.Context, key string) (domain.File,
 	n, err := io.ReadFull(body, head)
 	body.Close()
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		return domain.File{}, fmt.Errorf("read assembled file: %w", err)
+		return domain.File{}, fmt.Errorf("read stored file: %w", err)
 	}
 
 	detected := domain.NormalizeContentType(http.DetectContentType(head[:n]))
 	if detected != domain.NormalizeContentType(file.ContentType) {
-		if err := m.files.Delete(ctx, key); err != nil {
-			return domain.File{}, fmt.Errorf("delete mismatched file: %w", err)
-		}
-		return domain.File{}, fmt.Errorf("%w: declared %s, detected %s", domain.ErrContentTypeMismatch, file.ContentType, detected)
+		return file, fmt.Errorf("%w: declared %s, detected %s", domain.ErrContentTypeMismatch, file.ContentType, detected)
 	}
 	return file, nil
 }
@@ -329,11 +342,14 @@ func (m *Multipart) openUpload(ctx context.Context, id string) (domain.FileRecor
 	return rec, nil
 }
 
-// abortQuietly discards a storage upload on a best-effort basis: the bucket
-// lifecycle rule removes whatever is left after MULTIPART_ABORT_AFTER_DAYS.
-func (m *Multipart) abortQuietly(ctx context.Context, key, uploadID string) {
+// abortQuietly discards a storage upload on a best-effort basis and reports
+// whether it is gone. Whatever is left is removed by the reconciler or the
+// bucket lifecycle rule (MULTIPART_ABORT_AFTER_DAYS).
+func (m *Multipart) abortQuietly(ctx context.Context, key, uploadID string) bool {
 	err := m.parts.AbortMultipart(context.WithoutCancel(ctx), key, uploadID)
 	if err != nil && !errors.Is(err, domain.ErrUploadNotFound) {
-		m.log.WarnContext(ctx, "multipart upload not aborted; the lifecycle rule removes it", "key", key, "err", err)
+		m.log.WarnContext(ctx, "multipart upload not aborted; cleaned up later", "key", key, "err", err)
+		return false
 	}
+	return true
 }

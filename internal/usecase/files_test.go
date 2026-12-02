@@ -263,8 +263,8 @@ func TestDelete_IsSoftAndRemovesTheObject(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 	stored := mustGet(t, env.repo, rec.ID)
-	if stored.Status != domain.StatusDeleted || stored.DeletedAt.IsZero() {
-		t.Errorf("record = %+v, want deleted with DeletedAt", stored)
+	if stored.Status != domain.StatusDeleted || stored.DeletedAt.IsZero() || stored.PurgedAt.IsZero() {
+		t.Errorf("record = %+v, want deleted, with DeletedAt and PurgedAt", stored)
 	}
 	if _, err := env.store.Stat(ctx, rec.Key); !errors.Is(err, domain.ErrNotFound) {
 		t.Errorf("object should be removed, Stat err = %v", err)
@@ -291,6 +291,9 @@ func TestDelete_StorageFailureStillHidesTheFile(t *testing.T) {
 	}
 	if _, _, err := svc.Download(ctx, rec.ID); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("Download after Delete: err = %v, want ErrNotFound", err)
+	}
+	if got := mustGet(t, repo, rec.ID); !got.PurgedAt.IsZero() {
+		t.Fatalf("record = %+v, want PurgedAt zero so the reconciler retries the removal", got)
 	}
 }
 

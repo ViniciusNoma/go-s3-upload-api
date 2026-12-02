@@ -280,3 +280,48 @@ func TestLoad_MetadataInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestLoad_ReconcileDefaults(t *testing.T) {
+	t.Setenv("STORAGE_DRIVER", "memory")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ReconcileInterval != time.Minute || cfg.ReconcileStaleAfter != 15*time.Minute {
+		t.Fatalf("reconcile = every %s, stale after %s; want 1m and 15m", cfg.ReconcileInterval, cfg.ReconcileStaleAfter)
+	}
+}
+
+func TestLoad_ReconcileFromEnv(t *testing.T) {
+	t.Setenv("STORAGE_DRIVER", "memory")
+	t.Setenv("RECONCILE_INTERVAL", "0")
+	t.Setenv("RECONCILE_STALE_AFTER", "1h")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ReconcileInterval != 0 || cfg.ReconcileStaleAfter != time.Hour {
+		t.Fatalf("reconcile = every %s, stale after %s; want off and 1h", cfg.ReconcileInterval, cfg.ReconcileStaleAfter)
+	}
+}
+
+func TestLoad_ReconcileInvalid(t *testing.T) {
+	tests := map[string]map[string]string{
+		"interval not a duration": {"RECONCILE_INTERVAL": "often"},
+		"negative interval":       {"RECONCILE_INTERVAL": "-1m"},
+		"zero stale after":        {"RECONCILE_STALE_AFTER": "0"},
+	}
+	for name, env := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("STORAGE_DRIVER", "memory")
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := config.Load(); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}

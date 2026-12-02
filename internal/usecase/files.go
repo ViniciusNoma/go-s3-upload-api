@@ -153,8 +153,9 @@ func (f *Files) List(ctx context.Context, in ListInput) (FilesPage, error) {
 }
 
 // Delete is a soft delete: the record moves to deleted (and disappears for
-// clients at once), then the object is removed. If removing the object
-// fails, the delete still succeeds: the reconciler retries it later.
+// clients at once), then the object is removed and the record marked
+// purged. If removing the object fails, the delete still succeeds: the
+// record stays unpurged and the reconciler retries the removal.
 func (f *Files) Delete(ctx context.Context, id string) error {
 	rec, err := f.readyRecord(ctx, id)
 	if err != nil {
@@ -167,10 +168,13 @@ func (f *Files) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("mark file deleted: %w", err)
 	}
-	if err := f.storage.Delete(context.WithoutCancel(ctx), rec.Key); err != nil {
+	cleanup := context.WithoutCancel(ctx)
+	if err := f.storage.Delete(cleanup, rec.Key); err != nil {
 		f.log.WarnContext(ctx, "object of a deleted file not removed; the reconciler retries",
 			"id", id, "key", rec.Key, "err", err)
+		return nil
 	}
+	markPurged(cleanup, f.repo, f.log, id)
 	return nil
 }
 
@@ -209,6 +213,14 @@ func markFailed(ctx context.Context, repo FileRepository, log *slog.Logger, id s
 	_, err := repo.Transition(context.WithoutCancel(ctx), StatusChange{ID: id, From: from, To: domain.StatusFailed})
 	if err != nil {
 		log.WarnContext(ctx, "could not mark file failed; the reconciler resolves it", "id", id, "from", from, "err", err)
+	}
+}
+
+// markPurged records a storage cleanup that already happened. A failure only
+// means the reconciler repeats the (idempotent) cleanup later.
+func markPurged(ctx context.Context, repo FileRepository, log *slog.Logger, id string) {
+	if err := repo.MarkPurged(ctx, id); err != nil {
+		log.WarnContext(ctx, "could not mark file purged; the reconciler retries", "id", id, "err", err)
 	}
 }
 
