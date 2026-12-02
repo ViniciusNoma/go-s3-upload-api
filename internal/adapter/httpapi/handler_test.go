@@ -57,7 +57,7 @@ func newServer(t *testing.T, store backend) http.Handler {
 		PresignTTL: 10 * time.Minute,
 	})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return httpapi.NewRouter(files, uploads, logger, maxBytes)
+	return httpapi.NewRouter(files, uploads, logger, maxBytes, httpapi.RateLimit{})
 }
 
 func multipartBody(t *testing.T, field, filename string, content []byte) (*bytes.Buffer, string) {

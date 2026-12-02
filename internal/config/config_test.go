@@ -141,3 +141,72 @@ func TestLoad_MultipartInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestLoad_RateLimitDefaults(t *testing.T) {
+	t.Setenv("S3_BUCKET", "b")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RateLimitDriver != config.RateLimitMemory || cfg.RateLimitWindow != time.Minute {
+		t.Errorf("driver = %q, window = %s", cfg.RateLimitDriver, cfg.RateLimitWindow)
+	}
+	want := config.RateLimits{Upload: 30, StartMultipart: 10, PartURLs: 60, DownloadURL: 120}
+	if cfg.RateLimits != want {
+		t.Errorf("limits = %+v, want %+v", cfg.RateLimits, want)
+	}
+}
+
+func TestLoad_RateLimitFromEnv(t *testing.T) {
+	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("RATE_LIMIT_DRIVER", "redis")
+	t.Setenv("REDIS_URL", "redis://redis:6379")
+	t.Setenv("RATE_LIMIT_WINDOW", "10s")
+	t.Setenv("RATE_LIMIT_UPLOAD", "5")
+	t.Setenv("RATE_LIMIT_START_MULTIPART", "6")
+	t.Setenv("RATE_LIMIT_PART_URLS", "7")
+	t.Setenv("RATE_LIMIT_DOWNLOAD_URL", "8")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RateLimitDriver != config.RateLimitRedis || cfg.RedisURL != "redis://redis:6379" || cfg.RateLimitWindow != 10*time.Second {
+		t.Errorf("cfg = %+v", cfg)
+	}
+	if want := (config.RateLimits{Upload: 5, StartMultipart: 6, PartURLs: 7, DownloadURL: 8}); cfg.RateLimits != want {
+		t.Errorf("limits = %+v", cfg.RateLimits)
+	}
+}
+
+func TestLoad_RateLimitInvalid(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"unknown driver":         {"RATE_LIMIT_DRIVER": "ftp"},
+		"redis without url":      {"RATE_LIMIT_DRIVER": "redis", "REDIS_URL": ""},
+		"bad window":             {"RATE_LIMIT_WINDOW": "soon"},
+		"zero window":            {"RATE_LIMIT_WINDOW": "0s"},
+		"zero limit":             {"RATE_LIMIT_UPLOAD": "0"},
+		"non-numeric limit":      {"RATE_LIMIT_PART_URLS": "many"},
+		"negative download rate": {"RATE_LIMIT_DOWNLOAD_URL": "-5"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("S3_BUCKET", "b")
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := config.Load(); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestLoad_RateLimitOff(t *testing.T) {
+	t.Setenv("S3_BUCKET", "b")
+	t.Setenv("RATE_LIMIT_DRIVER", "off")
+	cfg, err := config.Load()
+	if err != nil || cfg.RateLimitDriver != config.RateLimitOff {
+		t.Fatalf("Load = %q, %v", cfg.RateLimitDriver, err)
+	}
+}

@@ -140,4 +140,44 @@ expect_status 204 "abort upload" -X DELETE "$API/uploads/$AKEY?uploadId=$AUPID"
 expect_status 404 "aborted upload is gone" "$API/uploads/$AKEY/parts?uploadId=$AUPID"
 
 
+# --- Rate limiting (last: it exhausts the POST /uploads quota on purpose) ---
+echo "Rate limiting"
+WINDOW_SECONDS="${RATE_LIMIT_WINDOW_SECONDS:-10}" # must match the stack's RATE_LIMIT_WINDOW
+STARTED=()
+GOT_429=""
+for _ in $(seq 1 40); do
+  : > "$TMP/body"
+  code=$(curl -s -D "$TMP/headers" -o "$TMP/body" -w '%{http_code}' -H "Content-Type: application/json" \
+    -d '{"contentType":"text/plain"}' "$API/uploads" || true)
+  if [[ "$code" == 201 ]]; then
+    STARTED+=("$(jq -r '.key + " " + .uploadId' "$TMP/body")")
+    grep -qi '^RateLimit-Limit:' "$TMP/headers" || fail "allowed response is missing RateLimit-Limit"
+  elif [[ "$code" == 429 ]]; then
+    GOT_429=1; break
+  else
+    fail "unexpected status $code while filling the quota: $(cat "$TMP/body")"
+  fi
+done
+[[ -n "$GOT_429" ]] && pass "POST /uploads returns 429 after ${#STARTED[@]} requests" || fail "never hit the rate limit"
+
+RETRY=$(grep -i '^Retry-After:' "$TMP/headers" | tr -d '\r' | awk '{print $2}')
+[[ "$RETRY" =~ ^[0-9]+$ && "$RETRY" -ge 1 ]] && pass "429 carries Retry-After: ${RETRY}s" || fail "missing or invalid Retry-After"
+grep -qi '^RateLimit-Remaining: 0' "$TMP/headers" && pass "429 carries RateLimit-Remaining: 0" || fail "missing RateLimit-Remaining"
+[[ "$(jq -r .error "$TMP/body")" == "rate limit exceeded" ]] && pass "429 body explains the error" || fail "unexpected 429 body"
+
+sleep "$RETRY"
+post_json 201 "a request fits again after Retry-After" "/uploads" '{"contentType":"text/plain"}'
+STARTED+=("$(jq -r '.key + " " + .uploadId' "$TMP/body")")
+
+for s in "${STARTED[@]}"; do
+  read -r k u <<<"$s"
+  expect_status 204 "abort $k" -X DELETE "$API/uploads/$k?uploadId=$u" >/dev/null
+done
+pass "aborted the ${#STARTED[@]} uploads opened by this check"
+
+# Two windows clear the sliding counter, so the next run starts with a full quota.
+sleep $((WINDOW_SECONDS * 2))
+pass "waited ${WINDOW_SECONDS}s x 2 for the quota to reset"
+
+
 echo "All good ✅"

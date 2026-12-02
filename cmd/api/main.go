@@ -14,10 +14,13 @@ import (
 
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/httpapi"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/idgen"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/ratelimit/memlimit"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/ratelimit/redislimit"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/storage/memory"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/adapter/storage/s3store"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/config"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/domain"
+	"github.com/ViniciusNoma/go-s3-upload-api/internal/ratelimit"
 	"github.com/ViniciusNoma/go-s3-upload-api/internal/usecase"
 )
 
@@ -43,6 +46,11 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	limiter, closeLimiter, err := newLimiter(ctx, cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer closeLimiter()
 
 	// --- use cases ---
 	files := usecase.NewFiles(store, idgen.Random{}, usecase.Options{
@@ -62,8 +70,9 @@ func run(logger *slog.Logger) error {
 
 	// --- driving (inbound) adapter ---
 	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           httpapi.NewRouter(files, uploads, logger, cfg.MaxUploadBytes),
+		Addr: ":" + cfg.Port,
+		Handler: httpapi.NewRouter(files, uploads, logger, cfg.MaxUploadBytes,
+			httpapi.RateLimit{Limiter: limiter, Policies: rateLimitPolicies(cfg)}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      2 * time.Minute,
@@ -72,7 +81,7 @@ func run(logger *slog.Logger) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "addr", srv.Addr, "storage", cfg.StorageDriver)
+		logger.Info("server listening", "addr", srv.Addr, "storage", cfg.StorageDriver, "rate_limit", cfg.RateLimitDriver)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -150,4 +159,44 @@ func ensureBucketWithRetry(ctx context.Context, store *s3store.Storage, logger *
 		}
 	}
 	return err
+}
+
+// newLimiter picks the rate limiter from RATE_LIMIT_DRIVER. It returns a nil
+// limiter when rate limiting is off, and a close function to call on exit.
+func newLimiter(ctx context.Context, cfg config.Config, logger *slog.Logger) (ratelimit.Limiter, func(), error) {
+	noop := func() {}
+	switch cfg.RateLimitDriver {
+	case config.RateLimitOff:
+		logger.Warn("rate limiting is off")
+		return nil, noop, nil
+
+	case config.RateLimitMemory:
+		return memlimit.New(time.Now), noop, nil
+
+	case config.RateLimitRedis:
+		l, err := redislimit.New(redislimit.Options{URL: cfg.RedisURL, Prefix: "ratelimit:"})
+		if err != nil {
+			return nil, noop, err
+		}
+		// Not fatal: the middleware fails open, so the API serves requests
+		// while Redis is unavailable and limits again once it is back.
+		if err := l.Ping(ctx); err != nil {
+			logger.Warn("redis unreachable at startup; rate limiting fails open until it is back", "err", err)
+		}
+		return l, func() { _ = l.Close() }, nil
+
+	default:
+		return nil, noop, fmt.Errorf("unknown rate limit driver %q", cfg.RateLimitDriver)
+	}
+}
+
+// rateLimitPolicies maps the configured limits to the limited routes.
+func rateLimitPolicies(cfg config.Config) map[httpapi.Route]ratelimit.Policy {
+	p := func(n int) ratelimit.Policy { return ratelimit.Policy{Limit: n, Window: cfg.RateLimitWindow} }
+	return map[httpapi.Route]ratelimit.Policy{
+		httpapi.RouteUpload:         p(cfg.RateLimits.Upload),
+		httpapi.RouteStartMultipart: p(cfg.RateLimits.StartMultipart),
+		httpapi.RoutePartURLs:       p(cfg.RateLimits.PartURLs),
+		httpapi.RouteDownloadURL:    p(cfg.RateLimits.DownloadURL),
+	}
 }

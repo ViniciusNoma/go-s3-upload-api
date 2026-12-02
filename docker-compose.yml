@@ -12,11 +12,29 @@ services:
     volumes:
       - storage-data:/data
 
+  # Shared rate limit counters for every API instance. Valkey (valkey/valkey) is a
+  # protocol-compatible open source alternative. No port or volume: only the API
+  # talks to it, and rate limit counters are short-lived by nature.
+  redis:
+    image: redis:8-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
   api:
     build: .
     depends_on:
-      - storage
+      storage:
+        condition: service_started
+      redis:
+        condition: service_healthy
     environment:
+      RATE_LIMIT_DRIVER: redis
+      REDIS_URL: redis://redis:6379
+      # Short window so the e2e checks recover quickly; the code default is 1m.
+      RATE_LIMIT_WINDOW: ${RATE_LIMIT_WINDOW:-10s}
       PORT: 8080
       S3_REGION: us-east-1
       S3_BUCKET: ${S3_BUCKET:-uploads}
