@@ -116,6 +116,42 @@
       }
     },
     {
+      "name": "List files (paginated)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test(\"respects the limit\", () => pm.expect(body.files.length).to.be.at.most(1));",
+              "pm.test(\"nextCursor is a string or null\", () => pm.expect(body.nextCursor === null || typeof body.nextCursor === \"string\").to.be.true);"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/files?limit=1",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "files"
+          ],
+          "query": [
+            {
+              "key": "limit",
+              "value": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
       "name": "Download file",
       "event": [
         {
