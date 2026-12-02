@@ -89,6 +89,20 @@ The [`postman/`](postman) folder holds a ready-to-import collection and a local 
 
 The same collection runs headless with [Newman](https://github.com/postmanlabs/newman) (`make postman`, against the running stack) and in CI, so it is tested like the rest of the project. The repository file is the source of truth; edit it through PRs.
 
+## Concepts demonstrated
+
+Where to look for each concept in the code. A cross-project index lives on my [GitHub profile](https://github.com/ViniciusNoma/ViniciusNoma/blob/main/concepts.md).
+
+| Concept | Where |
+|---|---|
+| Concurrency | `sync.RWMutex` in the [in-memory storage](internal/adapter/storage/memory/memory.go); every test runs with `-race`; multipart parts uploaded in any order or in parallel |
+| Idempotency | retry-safe multipart completion ([`alreadyCompleted`](internal/usecase/multipart.go)) |
+| Data integrity | parts must be exactly `1..N` ([`ValidateCompleteParts`](internal/domain/multipart.go)); content checked after assembly ([`verifyContent`](internal/usecase/multipart.go)) |
+| Input security | content type sniffed from bytes ([`detectContentType`](internal/usecase/files.go)); server-generated keys ([`NewKey`](internal/domain/file.go)); `MaxBytesReader` and strict JSON |
+| Hexagonal architecture | ports owned by the use cases ([`ports.go`](internal/usecase/ports.go)); adapter chosen in the [composition root](cmd/api/main.go) |
+| Contract testing | one suite for fake and real storage ([`storagetest`](internal/storagetest)); responses validated against OpenAPI ([`contract_test.go`](internal/adapter/httpapi/contract_test.go)) |
+| Error translation | storage errors mapped to domain errors ([`mapErr`](internal/adapter/storage/s3store/s3.go)); domain errors to HTTP status ([`statusFor`](internal/adapter/httpapi/handler.go)) |
+
 ## Architecture
 
 ```mermaid
