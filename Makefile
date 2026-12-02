@@ -3,7 +3,7 @@
 test: ## unit tests (fast, no Docker)
 	go test ./... -race -count=1
 
-test-integration: ## integration tests (start an S3 container via testcontainers)
+test-integration: ## integration tests (start S3, Redis and Postgres containers via testcontainers)
 	go test ./... -race -count=1 -tags=integration
 
 cover: ## coverage across all tests

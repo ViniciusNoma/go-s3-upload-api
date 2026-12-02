@@ -56,3 +56,55 @@ type ListPage struct {
 	Files []domain.File // never nil
 	More  bool
 }
+
+// FileRepository is the outbound port for file metadata (one record per
+// file, see domain.FileRecord). Timestamps come from the repository clock.
+//
+//   - Create stores a new record in domain.StatusPending, whatever Status the
+//     input carries, and returns it with CreatedAt and UpdatedAt set. It
+//     returns domain.ErrFileExists when the ID or the key is taken.
+//   - Get returns domain.ErrNotFound for an unknown ID. Deleted records are
+//     returned too: whether they are visible is an application rule.
+//   - Transition is a compare-and-set: it changes the status only if the
+//     record is still in From, so two concurrent requests cannot both move
+//     it. It returns domain.ErrInvalidTransition (checked before any I/O),
+//     domain.ErrNotFound or domain.ErrStatusConflict.
+//   - List returns records in one status, newest first (ties broken by ID,
+//     descending), using keyset pagination.
+type FileRepository interface {
+	Create(ctx context.Context, rec domain.FileRecord) (domain.FileRecord, error)
+	Get(ctx context.Context, id string) (domain.FileRecord, error)
+	Transition(ctx context.Context, change StatusChange) (domain.FileRecord, error)
+	List(ctx context.Context, opts RecordListOptions) (RecordPage, error)
+}
+
+// StatusChange moves a record from one status to another. UploadID and Size
+// are written only when set (non-empty, positive); DeletedAt is set on the
+// move to domain.StatusDeleted.
+type StatusChange struct {
+	ID       string
+	From, To domain.Status
+	UploadID string
+	Size     int64
+}
+
+// RecordCursor points at the last record of a page: the next page starts
+// right after it in (CreatedAt, ID) descending order.
+type RecordCursor struct {
+	CreatedAt time.Time
+	ID        string
+}
+
+// RecordListOptions selects one page of records. After nil means the first page.
+type RecordListOptions struct {
+	Status domain.Status
+	After  *RecordCursor
+	Limit  int // 1..domain.MaxPageSize
+}
+
+// RecordPage is one page of records. More reports whether records exist
+// after the last one returned.
+type RecordPage struct {
+	Records []domain.FileRecord // never nil
+	More    bool
+}
